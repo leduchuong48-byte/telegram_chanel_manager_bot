@@ -13,7 +13,7 @@
 
 **简体中文** · [English](./README_en.md)
 
-[Bot 菜单预览](#界面预览) · [解决什么问题](#解决什么问题) · [核心能力与边界](#核心能力与边界) · [部署方式](#部署方式) · [配置说明](#配置说明) · [安全说明](#安全说明)
+[Bot 菜单预览](#界面预览) · [解决什么问题](#解决什么问题) · [核心能力与边界](#核心能力与边界) · [部署方式](#部署方式) · [配置说明](#配置说明)
 
 </div>
 
@@ -154,10 +154,3 @@ python3 web_app.py
 4. 需要全量历史去重时，发送 `/media_dedupe preview` 生成预演计划，确认无误后执行 `/media_dedupe execute <任务ID>`。
 5. 如需查看健康探针、任务日志或可视化编辑 `config.json`，可按需访问辅助 Web 管控台 `http://<your-host>:1009`。
 
-## 安全说明
-
-> [!IMPORTANT]
-> 严禁将真实 `config.json`、`.env`、`data/`、`sessions/` 与 `backups/` 提交至 Git 仓库或打入 Docker 镜像。
-
-> [!WARNING]
-> 首次部署后请立即替换默认 `secret_key` 与管理员密码哈希；新接入频道建议先保持 `dry_run: true` 与 `observe_only: true`，预演核对后再放行删除操作。

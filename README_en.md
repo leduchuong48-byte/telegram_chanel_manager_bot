@@ -13,7 +13,7 @@
 
 [简体中文](./README.md) · **English**
 
-[Screenshots](#screenshots) · [Features and Boundaries](#features-and-boundaries) · [Deployment](#deployment) · [Configuration](#configuration) · [Usage](#usage) · [Security](#security)
+[Screenshots](#screenshots) · [Features and Boundaries](#features-and-boundaries) · [Deployment](#deployment) · [Configuration](#configuration) · [Usage](#usage)
 
 </div>
 
@@ -90,7 +90,3 @@ docker compose up -d
 3. Use `/media_dedupe preview` and `/media_dedupe execute <task_id>` for controlled historical deduplication.
 4. Optionally open `http://<your-host>:1009` when you need the auxiliary Web Admin console.
 
-## Security
-
-> [!IMPORTANT]
-> Never commit `config.json`, `.env`, `data/`, `sessions/`, or `backups/`. Replace default `secret_key` and password hashes immediately after first deployment.
