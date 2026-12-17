@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}来源清洗 · 管理中心{% endblock %}
+{% block content %}
+<div class="page-header"><h1>来源清洗</h1><p>本页保留来源处理及旧规则任务维护。跨文件 ID 内容去重、标签合并与强制复扫请使用 <a href="/media_dedup">媒体文件去重</a>。</p></div>
+<div class="card" style="padding:20px; margin-bottom:16px">
+  <button onclick="act('/jobs',{dry_run:true,operation_scope:'dedupe'})">只读盘点</button>
+  <button onclick="act('/jobs',{operation_scope:'dedupe'})">启动历史去重</button>
+  <button onclick="act('/pause',{})">暂停写入</button>
+  <button onclick="act('/resume',{})">恢复处理</button>
+  <p id="enrollment"></p><p id="message" role="status"></p><p id="runtime"></p><p id="counts"></p>
+</div>
+<div class="card" style="padding:20px;overflow:auto"><h2>群组状态</h2><table><thead><tr><th>群组 ID</th><th>权限</th><th>说明</th><th>历史盘点 / 含来源 / 同资源重复（说明可能不同）</th></tr></thead><tbody id="chats"></tbody></table></div>
+<div class="card" style="padding:20px;overflow:auto"><h2>扫描任务</h2><table><thead><tr><th>任务</th><th>群组</th><th>状态</th><th>已扫描</th><th>已处理</th><th>错误</th><th>操作</th></tr></thead><tbody id="jobs"></tbody></table></div>
+<div class="card" style="padding:20px;overflow:auto"><h2>最近处理记录</h2><table><thead><tr><th>动作</th><th>群组</th><th>消息 / 相册</th><th>阶段</th><th>操作</th><th>重试时间</th><th>原因</th><th>处理</th></tr></thead><tbody id="actions"></tbody></table></div>
+<script>
+const token=localStorage.getItem('token');
+if(!token) location.href='/login';
+const headers={'Authorization':`Bearer ${token}`};
+const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const operations={tag:'标签重写',copy:'来源替换',delete_duplicate:'完全重复去重',delete_policy:'媒体规则删除',keep:'保护 / 保留'};
+const labels={pending:'等待处理',copying:'复制中',copied:'副本已确认',delete_pending:'等待删除原文',done:'完成',retry_wait:'等待重试',blocked:'权限或能力阻塞',review:'需要核对',source_gone:'原文已不存在',cancelled:'已取消',completed:'完成',paused:'已暂停',running:'运行中',failed:'失败'};
+async function load(){try{
+ const r=await fetch('/api/source-cleanup',{headers});if(!r.ok)throw new Error(await r.text());const d=await r.json();
+ document.getElementById('runtime').textContent=`运行状态：${d.runtime.status} · 用户账号 ${d.runtime.account_id} · ${d.runtime.detail}`;
+ document.getElementById('enrollment').textContent='群组接入：'+Object.entries(d.runtime.enrollment||{}).map(([id,state])=>id+' '+({write_allowed:'已核验可写',read_only:'只读盘点',blocked:'权限阻断',excluded:'已排除',pending_enrollment:'待接入',pending_verification:'待核验'}[state]||state)).join(' · ');
+ document.getElementById('counts').textContent=Object.entries(d.counts).map(([k,v])=>`${labels[k]||k} ${v}`).join(' · ');
+ document.getElementById('chats').innerHTML=d.chats.map(c=>`<tr><td>${c.chat_id}</td><td>${esc(c.capability)}</td><td>${esc(c.detail)}</td><td>${c.inventory_complete?'已盘点':'未完成'} · ${c.forwarded_units} · ${c.duplicate_units}</td></tr>`).join('');
+ document.getElementById('jobs').innerHTML=d.jobs.map(j=>`<tr><td>${esc(j.job_id)}</td><td>${j.chat_id}</td><td>${esc(labels[j.status]||j.status)}</td><td>${j.scanned}</td><td>${j.acted}</td><td>${esc(j.last_error)}<br>预演：${esc(JSON.stringify(j.preview_counts||{}))}<br>核验：${esc(JSON.stringify(j.verification||{}))}</td><td><button onclick="act('/jobs/${esc(j.job_id)}',{operation:'pause'})">暂停</button><button onclick="act('/jobs/${esc(j.job_id)}',{operation:'resume'})">继续</button><button onclick="act('/jobs/${esc(j.job_id)}',{operation:'cancel'})">取消</button></td></tr>`).join('');
+ document.getElementById('actions').innerHTML=d.actions.map(a=>`<tr><td>${a.action_id}</td><td>${a.chat_id}</td><td>${esc(a.source_key)}</td><td>${esc(labels[a.state]||a.state)}</td><td>${esc(operations[a.operation]||a.operation)}</td><td>${a.next_run_at?esc(new Date(a.next_run_at*1000).toLocaleString()):''}</td><td>${esc(a.last_error||a.note)}</td><td>${['blocked','review'].includes(a.state)?`<button onclick="act('/actions/${a.action_id}/retry',{})">核对后重试</button>`:''}</td></tr>`).join('');
+ }catch(e){document.getElementById('message').textContent=e.message;}}
+async function act(path,data){try{const r=await fetch('/api/source-cleanup'+path,{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify(data)});if(!r.ok)throw new Error(await r.text());document.getElementById('message').textContent='已提交';await load();}catch(e){document.getElementById('message').textContent=e.message;}}
+load();setInterval(load,5000);
+</script>
+{% endblock %}

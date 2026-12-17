@@ -436,6 +436,12 @@ class Database:
                 ON tag_build_sent(chat_id, message_id);
                 """
             )
+            self._conn.execute(
+                """CREATE TABLE IF NOT EXISTS message_tag_contributions (
+                account_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL, tag TEXT NOT NULL,
+                PRIMARY KEY(account_id,chat_id,message_id,tag))"""
+            )
 
             self._conn.execute(
                 """
@@ -725,6 +731,41 @@ class Database:
                       updated_at=excluded.updated_at
                     """,
                     (int(chat_id), tag, int(inc), now),
+                )
+
+    def record_message_tags(self, *, account_id: int, chat_id: int, message_id: int, tags: list[str]) -> None:
+        """Observe each message once, retaining legacy library weights as a floor.
+
+        Existing aggregate counts cannot be attributed to historical messages.
+        Do not add a full backfill to them again; known contributions are exact
+        and library popularity becomes at least their observed count.
+        """
+        normalized = {self._normalize_tag(tag) for tag in tags} - {""}
+        now = int(time.time())
+        with self._conn:
+            previous = {r[0] for r in self._conn.execute(
+                "SELECT tag FROM message_tag_contributions WHERE account_id=? AND chat_id=? AND message_id=?",
+                (account_id, chat_id, message_id),
+            )}
+            if previous == normalized:
+                return
+            self._conn.execute(
+                "DELETE FROM message_tag_contributions WHERE account_id=? AND chat_id=? AND message_id=?",
+                (account_id, chat_id, message_id),
+            )
+            self._conn.executemany(
+                "INSERT INTO message_tag_contributions VALUES(?,?,?,?)",
+                [(account_id, chat_id, message_id, tag) for tag in normalized],
+            )
+            for tag in normalized:
+                count = self._conn.execute(
+                    "SELECT count(*) FROM message_tag_contributions WHERE account_id=? AND chat_id=? AND tag=?",
+                    (account_id, chat_id, tag),
+                ).fetchone()[0]
+                self._conn.execute(
+                    "INSERT INTO tag_library VALUES(?,?,?,?) ON CONFLICT(chat_id,tag) DO UPDATE SET "
+                    "count=max(tag_library.count,excluded.count),updated_at=excluded.updated_at",
+                    (chat_id, tag, count, now),
                 )
 
     def merge_tag_counts(self, *, chat_id: int, old_tag: str, new_tag: str) -> None:
@@ -1717,36 +1758,25 @@ class Database:
     ) -> bool:
         now = int(time.time())
         expires = now + max(1, int(lease_seconds))
-        row = self._conn.execute(
-            "SELECT lock_key, job_id, lease_expires_at FROM target_locks WHERE lock_key=?",
-            (lock_key,),
-        ).fetchone()
-        if row is not None:
-            held_job = str(row['job_id'])
-            held_until = int(row['lease_expires_at'] or 0)
-            if held_job != job_id and held_until > now:
-                return False
         with self._conn:
-            self._conn.execute(
+            cursor = self._conn.execute(
                 """
-                INSERT INTO target_locks(lock_key, job_id, worker_id, lease_expires_at, created_at, updated_at)
-                VALUES(?, ?, ?, ?, ?, ?)
+                INSERT INTO target_locks(lock_key,job_id,worker_id,lease_expires_at,created_at,updated_at)
+                VALUES(?,?,?,?,?,?)
                 ON CONFLICT(lock_key) DO UPDATE SET
-                    job_id=excluded.job_id,
-                    worker_id=excluded.worker_id,
-                    lease_expires_at=excluded.lease_expires_at,
-                    updated_at=excluded.updated_at
-                """,
-                (lock_key, job_id, worker_id, expires, now, now),
-            )
-        return True
+                  job_id=excluded.job_id,worker_id=excluded.worker_id,
+                  lease_expires_at=excluded.lease_expires_at,updated_at=excluded.updated_at
+                WHERE target_locks.lease_expires_at<=excluded.updated_at
+                  OR (target_locks.job_id=excluded.job_id AND target_locks.worker_id=excluded.worker_id)
+                """, (lock_key,job_id,worker_id,expires,now,now))
+        return cursor.rowcount == 1
 
-    def release_target_lock(self, *, lock_key: str, job_id: str) -> None:
+    def release_target_lock(self, *, lock_key: str, job_id: str, worker_id: str | None = None) -> None:
         with self._conn:
-            self._conn.execute(
-                "DELETE FROM target_locks WHERE lock_key=? AND job_id=?",
-                (lock_key, job_id),
-            )
+            if worker_id is None:
+                self._conn.execute("DELETE FROM target_locks WHERE lock_key=? AND job_id=?", (lock_key,job_id))
+            else:
+                self._conn.execute("DELETE FROM target_locks WHERE lock_key=? AND job_id=? AND worker_id=?", (lock_key,job_id,worker_id))
 
     def list_target_locks(self) -> list[sqlite3.Row]:
         rows = self._conn.execute(

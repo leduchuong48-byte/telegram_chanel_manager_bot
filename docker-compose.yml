@@ -1,9 +1,12 @@
 services:
   telegram_mediachanel_manager_bot:
     build: .
-    image: telegram_mediachanel_manager_bot:4.1
+    image: leduchuong/telegram_mediachanel_manager_bot:4.2
     container_name: telegram_mediachanel_manager_bot
     restart: unless-stopped
+    # Optional custom DNS:
+    # dns:
+    #   - "1.1.1.1"
     env_file:
       - ./.env
     volumes:

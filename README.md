@@ -1,61 +1,163 @@
-# Telegram 群组/频道媒体管理器
+<div align="center">
+
+# Telegram 频道与群组媒体管家（Channel Manager Bot）
+
+**以 Telegram Bot `/menu` 交互式主控菜单为核心的频道/群组媒体去重、标签治理与来源清洗机器人（附 Web 辅助管控台）**
+
+![Version](https://img.shields.io/badge/Version-4.2-0a78ea?style=flat-square)
+![Telegram Bot](https://img.shields.io/badge/Telegram_Bot-%2Fmenu_Control-26a5e4?style=flat-square)
+![Python](https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square)
+![Telethon](https://img.shields.io/badge/Telethon-MTProto-1c93e3?style=flat-square)
+![FastAPI](https://img.shields.io/badge/FastAPI-Auxiliary_WebUI-009688?style=flat-square)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ed?style=flat-square)
+
+**简体中文** · [English](./README_en.md)
+
+[Bot 菜单预览](#界面预览) · [解决什么问题](#解决什么问题) · [核心能力与边界](#核心能力与边界) · [部署方式](#部署方式) · [配置说明](#配置说明) · [安全说明](#安全说明)
+
+</div>
+
+---
 
 ## 项目介绍
 
-面向 Telegram 群组和频道运营者的媒体去重、标签维护与内容治理工具，提供 Bot 运行能力和 FastAPI Web 管理台。
+Channel Manager Bot（`chanel_manager_bot`）是一套面向自托管 Telegram 频道与群组管理员的媒体治理机器人，当前统一发行版本为 **v4.2**。日常运维以 **Telegram 聊天内 `/menu` 交互式主控菜单** 为核心入口——在群组或管理员私聊中点按内联按钮即可完成补标签数量调整、媒体黑名单切换、自动隐藏来源、标签更新、置顶目录、批量清理与按大小/时长/类型做媒体筛选。
+
+> [!NOTE]
+> **Bot `/menu` 是主要日常操作入口**，手机端与桌面端 Telegram 均可直接点选；内置的 FastAPI Web 管控台（端口 `8000`，默认 Compose 映射 `1009:8000`）定位为**辅助管理面板**，用于初始配置维护、健康探针观测、大批量去重预演与审计排查。
+
+## 界面预览
+
+### Telegram Bot `/menu` 主控菜单示意图（主入口）
+
+<p align="center">
+  <img src="./docs/screenshots/bot-menu-main.png" width="260" alt="Telegram Bot /menu 主控菜单示意图" />
+  <img src="./docs/screenshots/bot-menu-filter.png" width="260" alt="Bot /start v4.2 与媒体筛选子菜单示意图" />
+  <img src="./docs/screenshots/bot-menu-dedupe.png" width="260" alt="媒体类型黑名单与 /media_dedupe 预演示意图" />
+</p>
+
+<p align="center">
+  <sub>以上为交互<b>示意图</b>（依据代码真实菜单结构与脱敏占位数据渲染，非生产环境实拍）：左为 <code>/menu</code> 13 项内联主控菜单，中为 <code>/start</code>（v4.2）与「媒体筛选」子菜单，右为「媒体类型黑名单」与 <code>/media_dedupe preview</code> 预演回执。</sub>
+</p>
+
+<details>
+<summary>展开查看 Web 辅助管控台截图（桌面端辅助功能）</summary>
+
+<br />
+
+Web 管控台作为辅助运行面，适合在初次部署、配置编辑或批量核验时使用：
+
+- **控制台总览**：![控制台总览](./docs/screenshots/dashboard.png)
+- **媒体文件去重流水线**：![媒体文件去重](./docs/screenshots/media-dedup.png)
+- **来源清洗与准入控制**：![来源清洗与准入控制](./docs/screenshots/source-cleanup.png)
+
+</details>
 
 ## 解决什么问题
 
-帮助运营者减少重复媒体、历史内容整理和风险内容复核中的重复劳动，并把任务状态、失败原因和人工确认集中到一个管理台。
+- **手机端日常管群不想切后台**：管理员在 Telegram 频道/群组内发现重复媒体、垃圾纯文本或需要更新标签目录时，直接发送 `/menu` 点按按钮即可处理，无需打开浏览器。
+- **跨渠道重复转发与冗余媒体堆积**：结合实时 `file_unique_id` 幂等去重与免下载近似属性去重，避免大频道全量下载算哈希的高昂流量和磁盘成本。
+- **清理动作风险高、容易丢标签或误删说明**：支持先保存/合并说明与末尾标签、二次复扫验收，并对正文、回复或置顶保护冲突项默认保留。
+- **多群来源清洗难控制边界**：内置来源自动隐藏开关与历史批量隐藏，默认只读观察，显式授权后才允许写入。
 
-## 目标用户
+## 核心能力与边界
 
-适合维护 Telegram 群组或频道内容目录、需要先预览再执行清理的个人运营者和小型团队。
+### `/menu` 主控菜单功能一览
 
-## 功能与边界
+| 菜单按钮 / 命令 | 核心能力 | 实现边界与保护机制 |
+| :--- | :--- | :--- |
+| **补标签数量 / 新建标签** | 一键调整单条媒体补齐标签上限，或快速向标签库新增标签 | 变更持久化写入配置/数据库，立即对后续任务生效 |
+| **媒体类型黑名单** | 勾选需要自动拦截清理的媒体类型（音频、贴纸、动图、文档等） | 需授予 Bot 删除消息管理员权限；群组场景按需关闭 Privacy Mode |
+| **自动隐藏来源 / 批量隐藏** | 实时自动隐藏转发来源，或对当前群组 / 全部管理群组（管理员私聊）批量隐藏历史来源 | 依赖 Telethon MTProto 会话与显式准入白名单，遵循频道与账号双层限速 |
+| **标签更新 / 置顶目录** | 清理黑名单与文本并补齐标签后重建目录；或直接置顶已有标签目录而无需重写历史 | `/tag_rebuild all` 与 `/tag_update` 与媒体去重衔接，等待验收后更新目录 |
+| **删除特定媒体 / 批量删除 / 清理纯文字** | 按说明文本精准删媒体（不误删纯文字）、从最新起删指定条数、或清理纯文字消息 | 危险动作均带二次「确认 / 取消」内联按钮保护 |
+| **媒体筛选** | 按媒体大小（MB）、时长（分钟）、媒体类型与纯文字开关筛选并清理不符合项 | 附带说明先保存并验证，再删除旧媒体 |
+| **`/media_dedupe` 去重指令** | 支持 `preview` / `run` / `status` 及 `execute\|pause\|resume\|cancel <任务ID>` | 近似属性匹配（大小+取整时长+分辨率）不等同于视觉画面相似度识别 |
+| **Web 辅助管控台（可选）** | 提供 `config.json` 编辑器、健康探针 `/health`、任务日志、复核与死信队列 | 仅作辅助运维界面；核心日常操作全部可在 Bot `/menu` 完成 |
 
-### 已实现功能
+### 工作链路概览
 
-- 通过 Bot 处理新媒体消息的重复检测，并支持幂等记录与待删除队列。
-- 通过 Telethon 用户会话进行历史消息扫描、标签提取、标签重建和标签目录维护。
-- Web 管理台提供任务中心、失败任务、日志、会话状态、可见性诊断和运行配置页面。
-- 内容治理工作台支持标签治理、广告风险分析、黑名单和人工确认流程。
-- 支持转发规则、文本屏蔽、媒体筛选、Bot 控制用户和 AI provider 配置管理。
-- 使用 SQLite 保存任务、去重和运行状态，并提供运行时健康检查。
-
-### 边界与风险
-
-- Telegram Bot API 通常只能处理收到的更新；历史扫描需要配置 Telethon 用户会话。
-- 删除操作需要目标群组或频道的相应管理员权限，建议先保持 dry-run 并人工复核。
-- 公开仓库不包含真实 token、API 凭据、session、数据库、备份或生产媒体；示例配置仅用于初始化。
-- 截图使用空数据库和演示登录状态，不能代表已连接 Telegram 账户或真实业务数据。
+```mermaid
+flowchart LR
+    A["管理员在 Telegram 发送 /menu"] --> B["Bot 内联菜单交互 (主入口)"]
+    B --> C["标签维护 / 黑名单 / 媒体筛选 / 批量清理"]
+    B --> D["/media_dedupe 近似属性去重与复扫验收"]
+    B --> E["来源隐藏与 MTProto 历史扫描"]
+    C & D & E --> F["SQLite 幂等存储 & config.json"]
+    G["FastAPI Web 管控台 (辅助功能)"] -. 配置/健康观测/审计 .-> F
+```
 
 ## 部署方式
 
-- 推荐使用 Docker Compose：复制 .env.example 为 .env，准备 config.json 后执行 docker compose up -d。
-- 可直接使用已发布镜像 leduchuong/telegram_mediachanel_manager_bot:4.1。
-- Web 管理台默认监听容器 8000 端口；compose 示例映射到主机 1009 端口，可按需调整。
-- 也可以按 Dockerfile 构建本地镜像：docker build -t telegram_mediachanel_manager_bot:4.1 .。
+### 1. 准备配置文件
+
+```bash
+cp config.json.example config.json
+cp .env.example .env
+mkdir -p data sessions backups
+```
+
+编辑 `config.json`，填入 Bot Token 与管理员配置，并务必替换默认的 `web_admin.secret_key` 与密码哈希。
+
+### 2. Docker Compose 部署（推荐）
+
+直接拉取 Docker Hub 预构建镜像（`linux/amd64`）并启动：
+
+```bash
+docker pull leduchuong/telegram_mediachanel_manager_bot:4.2
+docker compose up -d
+```
+
+如需从源码自行构建：
+
+```bash
+docker build -t leduchuong/telegram_mediachanel_manager_bot:4.2 .
+docker compose up -d
+```
+
+检查容器健康状态与离线自检：
+
+```bash
+docker ps --filter name=telegram_mediachanel_manager_bot --format "table {{.Names}}	{{.Image}}	{{.Status}}"
+docker exec telegram_mediachanel_manager_bot /opt/venv/bin/python /usr/local/bin/selfcheck.py
+```
+
+### 3. 本地 Python 运行
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt -r requirements-scan.txt -c requirements.lock
+python3 web_app.py
+```
 
 ## 配置说明
 
-- 复制 config.json.example 为 config.json，并设置 web_admin.secret_key；示例中的 change-me 只能作为占位符。
-- 在 config.json 的 bot 中配置 bot_token、api_id、api_hash、target_chat_ids 和 web_tg_session。
-- 首次部署建议保持 bot.dry_run=true、bot.delete_duplicates=false，完成权限和可见性检查后再启用写操作。
-- .env 仅保留容器日志、兼容路径和 SQLite 路径等基础设置，业务配置以 config.json 为准。
+业务配置的唯一权威源为 `config.json`；`.env` 仅保留容器级兼容项（如 `LOG_LEVEL`）。
+
+| 配置路径 / 变量 | 来源 | 说明 | 示例占位值 |
+| :--- | :--- | :--- | :--- |
+| `bot.dry_run` | `config.json` | 是否仅记录待删队列而不实际删除 | `true` |
+| `bot.delete_duplicates` | `config.json` | 是否允许自动删除重复媒体 | `false` |
+| `bot.tag_count` | `config.json` | 默认补标签数量（也可在 `/menu` 调整） | `3` |
+| `bot.target_chat_ids` | `config.json` | 受管目标群组/频道 ID 列表 | `[]` |
+| `source_cleanup.observe_only` | `config.json` | 来源清洗只读观察开关 | `true` |
+| `database.path` | `config.json` | SQLite 持久化数据库路径 | `./data/bot.db` |
+| `web_admin.secret_key` | `config.json` | Web 辅助面板会话签名密钥 | `change-me` |
+| `LOG_LEVEL` | `.env` | 容器日志级别 | `INFO` |
 
 ## 使用方式
 
-启动后访问 http://localhost:1009/login，使用 config.json 中的 Web 用户登录。先在执行会话中心确认 Telethon 会话，再从任务中心或内容治理页创建预览任务；确认结果后才执行删除或批量变更。
-
-## 截图
-
-![Web 管理台总览](screenshots/dashboard-desktop.png)
-
-![内容治理工作台](screenshots/content-ops-desktop.png)
-
-![移动端登录页](screenshots/login-mobile.png)
+1. 将 Bot 加入目标群组/频道并授予「删除消息」管理员权限（群组按需关闭 Privacy Mode）。
+2. 在群内或管理员私聊中发送 `/start` 确认版本为 `4.2`，随后发送 `/menu` 打开主控菜单。
+3. 直接通过 `/menu` 内联按钮调整「补标签数量」「媒体类型黑名单」「自动隐藏来源」或进入「媒体筛选」「标签更新」「置顶目录」。
+4. 需要全量历史去重时，发送 `/media_dedupe preview` 生成预演计划，确认无误后执行 `/media_dedupe execute <任务ID>`。
+5. 如需查看健康探针、任务日志或可视化编辑 `config.json`，可按需访问辅助 Web 管控台 `http://<your-host>:1009`。
 
 ## 安全说明
 
-发布前已从 staging 排除环境文件、真实配置、Telegram session、数据库、备份、缓存和运行日志，并通过内置扫描、Gitleaks 与 TruffleHog。请使用部署环境注入真实凭据，设置强 Web 密钥，限制管理台网络暴露范围，并在启用删除前进行 dry-run 验证。
+> [!IMPORTANT]
+> 严禁将真实 `config.json`、`.env`、`data/`、`sessions/` 与 `backups/` 提交至 Git 仓库或打入 Docker 镜像。
+
+> [!WARNING]
+> 首次部署后请立即替换默认 `secret_key` 与管理员密码哈希；新接入频道建议先保持 `dry_run: true` 与 `observe_only: true`，预演核对后再放行删除操作。

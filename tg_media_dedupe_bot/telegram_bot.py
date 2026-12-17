@@ -9,6 +9,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -34,10 +35,11 @@ from telegram.ext import (
     filters,
 )
 
-from tg_media_dedupe_bot import __version__
+from tg_media_dedupe_bot import __version__, access_review
 from tg_media_dedupe_bot.config import Config, load_config
 from tg_media_dedupe_bot.controller_auth import resolve_controller_policy
 from tg_media_dedupe_bot.db import Database
+from tg_media_dedupe_bot.menu_media import MenuMediaJobs
 from tg_media_dedupe_bot.models import MediaItem, ProcessDecision
 from tg_media_dedupe_bot.telethon_scan import ScanResult, run_scan
 from tg_media_dedupe_bot.telethon_tags import (
@@ -52,6 +54,10 @@ from tg_media_dedupe_bot.reliability import TelegramFailure, classify_delete_err
 from tg_media_dedupe_bot.forwarding import BotForwardingEngine, ForwardingRule, parse_forwarding_rules
 from tg_media_dedupe_bot.source_hiding import copy_and_delete_message, has_visible_source, hide_history, HideStats
 from tg_media_dedupe_bot.deletion_queue import process_pending_deletions
+from tg_media_dedupe_bot.message_policy import (
+    bot_id_from_token, migrate_text_blacklist,
+    protection_reason, review_legacy_deletion,
+)
 from tg_media_dedupe_bot.tag_extraction import (
     HASHTAG_RE as _HASHTAG_RE,
     extract_bot_hashtags,
@@ -67,10 +73,64 @@ _MANAGED_CHAT_TYPES = {"group", "supergroup", "channel"}
 _BOT_MANAGE_STATUSES = {"administrator", "creator"}
 _INACTIVE_MEMBER_STATUSES = {"left", "kicked"}
 
-_AD_LINK_RE = re.compile(r"(https?://|t\.me/|telegram\.me/|www\.)", re.IGNORECASE)
-_MEDIA_BLACKLIST_TYPES = ("video", "audio", "photo", "text", "document")
+_MEDIA_BLACKLIST_TYPES = ("video", "audio", "photo", "document")
 _BOT_ALLOWED_UPDATES = ("message", "channel_post", "callback_query", "my_chat_member")
 _LOGGER = logging.getLogger("tg_media_dedupe_bot")
+
+
+def _queue_tag_directory_followup(db: Database, *, job_id: str, chat_id: int, chat_username: str | None) -> None:
+    key = f'tag_directory_followup:{job_id}'
+    if db.get_setting(key) is None:
+        db.set_setting(key, json.dumps({'job_id': job_id, 'chat_id': chat_id, 'chat_username': chat_username, 'state': 'pending'}))
+        if not job_id.startswith('media-'):
+            db.append_job_event(job_id=job_id, event_type='directory_followup_queued')
+
+
+async def _process_tag_directory_followups_once(
+    db: Database, publish: Callable[[dict[str, Any]], Awaitable[None]],
+    can_publish: Callable[[dict[str, Any]], bool] | None = None,
+) -> None:
+    rows = db._conn.execute("SELECT key,value FROM settings WHERE key LIKE 'tag_directory_followup:%'").fetchall()
+    for row in rows:
+        value = json.loads(row['value'])
+        if value['state'] not in {'pending', 'dispatching'}:
+            continue
+        if value['state'] == 'dispatching':
+            # A restart cannot establish whether Telegram accepted a publication.
+            value.update(state='review', reason='directory_publish_interrupted')
+        else:
+            job = db.get_job(value['job_id'])
+            if job is None and value['job_id'].startswith('media-'):
+                exists=db._conn.execute("SELECT 1 FROM sqlite_master WHERE name='media_dedup_runs'").fetchone()
+                media=db._conn.execute('SELECT status,failures FROM media_dedup_runs WHERE run_id=?',(value['job_id'],)).fetchone() if exists else None
+                if media:
+                    job={'status':'completed' if media['status'] in {'accepted','accepted_with_exceptions'} else
+                         'failed' if media['status'] in {'needs_review','cancelled'} else 'running', 'failed':media['failures']}
+            if job is None or job['status'] in {'failed', 'failed_permanent', 'dead_letter', 'cancelled'}:
+                value.update(state='blocked', reason='parent_not_successful')
+            elif job['status'] != 'completed':
+                continue
+            elif job['failed']:
+                value.update(state='blocked', reason='parent_has_unresolved_actions')
+            else:
+                if can_publish is not None and not can_publish(value):
+                    continue
+                value['state'] = 'dispatching'
+                db.set_setting(row['key'], json.dumps(value))
+                try:
+                    await publish(value)
+                except asyncio.CancelledError:
+                    value.update(state='review', reason='directory_publish_cancelled')
+                    db.set_setting(row['key'], json.dumps(value))
+                    if asyncio.current_task().cancelling():
+                        raise
+                except Exception as exc:  # noqa: BLE001 - publication uncertainty requires review, never blind retry
+                    value.update(state='review', reason=type(exc).__name__)
+                else:
+                    value['state'] = 'done'
+        db.set_setting(row['key'], json.dumps(value))
+        if not value['job_id'].startswith('media-'):
+            db.append_job_event(job_id=value['job_id'], event_type=f"directory_followup_{value['state']}", payload_json=json.dumps({'reason': value.get('reason', '')}))
 
 
 def _classify_delete_error(exc: BaseException) -> TelegramFailure:
@@ -364,8 +424,6 @@ def _is_forwarded_message(message: Message) -> bool:
 def _contains_ad_text(text: str, keywords: list[str]) -> bool:
     if not text:
         return False
-    if _AD_LINK_RE.search(text):
-        return True
     folded = text.casefold()
     for keyword in keywords:
         if keyword and keyword.casefold() in folded:
@@ -778,6 +836,9 @@ class TextPurgeState:
 @dataclass
 class DeleteByTextInput:
     user_id: int
+    token: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    expires_at: float = field(default_factory=lambda: time.monotonic() + 600)
+    message_id: int | None = None
     keyword: str | None = None
     step: str = "await_input"
 
@@ -839,6 +900,9 @@ media_filter_default: MediaFilterSettings | None = None
 @dataclass
 class MediaFilterInput:
     user_id: int
+    token: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    expires_at: float = field(default_factory=lambda: time.monotonic() + 600)
+    message_id: int | None = None
     step: str = "menu"
     pending_kind: str | None = None
     pending_op: str | None = None
@@ -891,7 +955,7 @@ def run_bot() -> None:
         if not path.exists():
             return {}
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            return access_review.effective_config(json.loads(path.read_text(encoding="utf-8")), path.parent)
         except Exception as exc:  # noqa: BLE001
             log.warning("config_json_load_failed error=%s", exc)
             return {}
@@ -961,8 +1025,10 @@ def run_bot() -> None:
     _start_health_server()
 
     db = Database(config.db_path)
+    access_review.initialize(db)
     forwarding_engine = BotForwardingEngine(db, get_forwarding_rules)
     heartbeat_task: asyncio.Task[None] | None = None
+    tag_followup_task: asyncio.Task[None] | None = None
     def _migrate_text_block_to_file() -> None:
         keywords = db.list_text_block_keywords()
         if not keywords:
@@ -1023,12 +1089,8 @@ def run_bot() -> None:
     batch_delete_inputs: dict[int, BatchDeleteInput] = {}
     tag_add_inputs: dict[int, TagAddInput] = {}
     media_filter_inputs: dict[int, MediaFilterInput] = {}
-    delete_by_text_tasks: dict[int, asyncio.Task] = {}
-    delete_by_text_states: dict[int, DeleteByTextState] = {}
     batch_delete_tasks: dict[int, asyncio.Task] = {}
     batch_delete_states: dict[int, BatchDeleteState] = {}
-    media_filter_tasks: dict[int, asyncio.Task] = {}
-    media_filter_states: dict[int, MediaFilterState] = {}
     source_hide_tasks: dict[int, asyncio.Task] = {}
     source_hide_states: dict[int, HideStats] = {}
     login_states: dict[int, PendingLogin] = {}
@@ -1140,8 +1202,11 @@ def run_bot() -> None:
 
     async def _effective_media_blacklist(chat_id: int) -> set[str]:
         async with db_lock:
-            raw = db.get_setting(_media_blacklist_key(chat_id))
-        return _parse_media_blacklist(raw)
+            return migrate_text_blacklist(db, chat_id)
+
+    def _unified_owns(chat_id: int) -> bool:
+        from app.services.source_cleanup import owns_chat
+        return owns_chat(_load_config_json(), chat_id)
 
     async def _source_hide_enabled(chat_id: int) -> bool:
         async with db_lock:
@@ -1154,6 +1219,14 @@ def run_bot() -> None:
             db.set_setting(_chat_setting_key(chat_id, "hide_forward_source"), "1" if enabled else "0")
 
     async def _start_source_hide(chat_id: int, context: ContextTypes.DEFAULT_TYPE, *, all_chats: bool = False) -> None:
+        if _load_config_json().get("source_cleanup", {}).get("enabled"):
+            from app.services.source_cleanup import submit_from_bot
+            try:
+                jobs = await submit_from_bot(chat_id, all_chats)
+                await context.bot.send_message(chat_id=chat_id, text="持久化清洗任务已提交：\n" + "\n".join(jobs))
+            except Exception as exc:
+                await context.bot.send_message(chat_id=chat_id, text=f"清洗任务未提交：{exc}")
+            return
         if source_hide_tasks and (all_chats or chat_id in source_hide_tasks):
             await context.bot.send_message(chat_id=chat_id, text="已有来源隐藏任务在运行")
             return
@@ -1173,21 +1246,29 @@ def run_bot() -> None:
                 from telethon import TelegramClient  # type: ignore
                 if config.tg_api_id is None or not config.tg_api_hash:
                     raise RuntimeError("缺少 Telethon API 配置")
-                client = TelegramClient(config.tg_session, config.tg_api_id, config.tg_api_hash)
-                await client.connect()
-                try:
-                    if not await client.is_user_authorized():
-                        raise RuntimeError("Telethon 用户 session 未授权")
-                    for target in targets:
-                        if not all_chats and not await _source_hide_enabled(target):
-                            continue
-                        result = await hide_history(client=client, bot=context.bot, chat_id=target)
-                        total.scanned += result.scanned
-                        total.converted += result.converted
-                        total.skipped += result.skipped
-                        total.failed += result.failed
-                finally:
-                    await client.disconnect()
+                async with telethon_lock:
+                    client = TelegramClient(config.tg_session, config.tg_api_id, config.tg_api_hash)
+                    try:
+                        await client.connect()
+                        if not await client.is_user_authorized():
+                            raise RuntimeError("Telethon 用户 session 未授权")
+                        for target in targets:
+                            if not all_chats and not await _source_hide_enabled(target):
+                                continue
+                            result = await hide_history(client=client, bot=context.bot, chat_id=target)
+                            total.scanned += result.scanned
+                            total.converted += result.converted
+                            total.skipped += result.skipped
+                            total.failed += result.failed
+                    finally:
+                        try:
+                            await client.disconnect()
+                        except Exception:
+                            log.exception("source_hide_disconnect_failed")
+                            try:
+                                client.session.close()
+                            except Exception:
+                                log.exception("source_hide_session_close_failed")
                 await context.bot.send_message(chat_id=chat_id, text=f"来源隐藏完成：扫描 {total.scanned}，转换 {total.converted}，跳过 {total.skipped}，失败 {total.failed}")
             except asyncio.CancelledError:
                 await context.bot.send_message(chat_id=chat_id, text=f"来源隐藏已取消：扫描 {total.scanned}，转换 {total.converted}，失败 {total.failed}")
@@ -1204,6 +1285,8 @@ def run_bot() -> None:
     async def _maybe_hide_source(message: Any, context: ContextTypes.DEFAULT_TYPE) -> Any:
         chat = getattr(message, "chat", None)
         chat_id = int(getattr(chat, "id", 0) or 0)
+        if _unified_owns(chat_id):
+            return message
         if not chat_id or not has_visible_source(message) or not await _source_hide_enabled(chat_id):
             return message
         dry_run, delete_enabled = await _effective_mode(chat_id)
@@ -1249,11 +1332,11 @@ def run_bot() -> None:
     def _delete_by_text_prompt_markup() -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup([[InlineKeyboardButton("取消", callback_data="cm:delete_by_text_cancel")]])
 
-    def _delete_by_text_confirm_markup() -> InlineKeyboardMarkup:
+    def _delete_by_text_confirm_markup(token: str) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup(
             [
                 [
-                    InlineKeyboardButton("确认", callback_data="cm:delete_by_text_confirm"),
+                    InlineKeyboardButton("确认", callback_data=f"cm:delete_by_text_confirm:{token}"),
                     InlineKeyboardButton("取消", callback_data="cm:delete_by_text_cancel"),
                 ]
             ]
@@ -1350,6 +1433,8 @@ def run_bot() -> None:
                 f"- 媒体时长：{duration_text}",
                 f"- 媒体类型：{type_text}",
                 f"- 筛选纯文字：{text_flag}",
+                "- 附带说明：先保存并验证，再删除媒体",
+                "- 确认开始后自动扫描并执行，说明合并到保留视频\n- 无法原位编辑时自动生成带说明的新视频消息，验证后清理旧消息；新消息时间与链接会变化",
             ]
         )
 
@@ -1435,11 +1520,11 @@ def run_bot() -> None:
         rows.append([InlineKeyboardButton("返回", callback_data="cm:media_filter")])
         return InlineKeyboardMarkup(rows)
 
-    def _media_filter_confirm_markup() -> InlineKeyboardMarkup:
+    def _media_filter_confirm_markup(token: str) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup(
             [
                 [
-                    InlineKeyboardButton("确认", callback_data="cm:media_filter_confirm"),
+                    InlineKeyboardButton("确认", callback_data=f"cm:media_filter_confirm:{token}"),
                     InlineKeyboardButton("取消", callback_data="cm:media_filter_cancel"),
                 ]
             ]
@@ -1490,6 +1575,20 @@ def run_bot() -> None:
                 return False
         return True
 
+    menu_media = MenuMediaJobs(config=config, db=db, lock=telethon_lock,
+        owned=_unified_owns, resolve=_resolve_entity_telethon, effective_mode=_effective_mode)
+
+    def _valid_menu_confirmation(pending, parts, query) -> bool:
+        return bool(pending and len(parts) == 3 and parts[2] == pending.token
+                    and time.monotonic() <= pending.expires_at
+                    and pending.message_id == query.message.message_id)
+
+    def _menu_media_protected(message) -> bool:
+        return bool(getattr(message, 'action', None) or getattr(message, 'pinned', False)
+                    or getattr(message, 'noforwards', False) or getattr(message, 'reply_markup', None)
+                    or any(type(e).__name__ == 'MessageEntityBotCommand' or getattr(e, 'type', None) == 'bot_command'
+                           for e in getattr(message, 'entities', None) or []))
+
     async def _send_main_menu(
         *,
         chat_id: int,
@@ -1505,8 +1604,9 @@ def run_bot() -> None:
             f"- 媒体黑名单：{','.join(sorted(blacklist)) if blacklist else '无'}\n"
             f"- 自动隐藏来源：{'开' if hide_enabled else '关'}\n"
             "- 标签更新：清理黑名单/文本并补齐标签后生成目录\n"
+            "- 置顶目录：直接置顶已有标签目录，无需重写历史消息\n"
             "- 新建标签：添加到标签库\n"
-            "- 删除特定媒体：删除包含指定文本的消息\n"
+            "- 删除特定媒体：删除说明中包含指定文本的媒体，不删除纯文本\n"
             "- 批量删除：从最新开始删除指定条数\n"
             "- 媒体筛选：按大小/时长/类型筛选并删除不符合项"
         )
@@ -1518,6 +1618,7 @@ def run_bot() -> None:
                 [InlineKeyboardButton("批量隐藏当前群组历史消息", callback_data="cm:source_hide_batch")],
                 [InlineKeyboardButton("批量处理全部管理群组（管理员私聊）", callback_data="cm:source_hide_all")],
                 [InlineKeyboardButton("标签更新", callback_data="cm:tag_update")],
+                [InlineKeyboardButton("置顶目录", callback_data="cm:tag_list")],
                 [InlineKeyboardButton("新建标签", callback_data="cm:tag_add")],
                 [InlineKeyboardButton("删除特定媒体", callback_data="cm:delete_by_text")],
                 [InlineKeyboardButton("批量删除（最新）", callback_data="cm:batch_delete")],
@@ -1626,6 +1727,10 @@ def run_bot() -> None:
         context: ContextTypes.DEFAULT_TYPE,
         event_type: str,
     ) -> bool:
+        if reason in {'media_blacklist:text', 'ad_block'}:
+            async with db_lock:
+                review_legacy_deletion(db, chat_id, message_id, 'ad_keyword' if reason == 'ad_block' else 'preserve_human_text')
+            return False
         async with db_lock:
             db.add_pending_deletion(
                 chat_id=chat_id,
@@ -1731,6 +1836,15 @@ def run_bot() -> None:
         reason: str,
         event_type: str,
     ) -> bool:
+        if reason in {'media_blacklist:text', 'ad_block'}:
+            async with db_lock:
+                review_legacy_deletion(db, chat_id, message_id, 'ad_keyword' if reason == 'ad_block' else 'preserve_human_text')
+            return False
+        current = await client.get_messages(entity, ids=[message_id])
+        if not current or current[0] is None:
+            return False
+        if protection_reason(current[0], bot_id=bot_id_from_token(config.bot_token), bot_username=getattr(application.bot, 'username', '') or ''):
+            return False
         async with db_lock:
             db.add_pending_deletion(
                 chat_id=chat_id,
@@ -2121,10 +2235,12 @@ def run_bot() -> None:
             "- /tags_pin [N] [MAX]：回溯提取 #标签，生成“标签目录”并置顶（标签过多会自动分多条置顶；需要 Telethon 用户账号 session；N=扫描条数，0=不限制；MAX=展示的唯一标签数上限，0=不限制）",
             "- /tags_pin <chat> [N] [MAX]：同上，显式指定目标（chat 支持 -100.../@username/邀请链接）",
             "- /tag_pin：/tags_pin 的别名",
+            "- /tag_list：置顶已有标签目录；无已保存目录时使用现有标签库发布，不扫描或重写历史消息",
             "- /tag_build：扫描历史媒体消息，按标签库出现次数优先匹配并补标签（最多 TAG_COUNT 个，默认 3，最大 10；限制条数由 TAG_BUILD_LIMIT 控制）",
             "- /tag_build_status：查看 tag_build 进度",
             "- /tag_build_stop：停止 tag_build 任务",
-            "- /tag_rebuild [N|all]：历史消息标签替换+屏蔽文本删除（N=条数，从最新开始；all=全部，从最早开始）",
+            "- /tag_rebuild all：标签重建＋媒体内容去重＋二次复扫（已纳管群）",
+            "- /media_dedupe preview|run|status：媒体去重预演 / 执行 / 状态；execute|pause|resume|cancel 任务ID 控制任务",
             "- /tag_update：标签更新（清理黑名单/屏蔽文本/补齐标签并生成目录）",
             "- /tag_stop：停止当前 chat 所有任务（scan/tags_pin/tag_build/tag_rebuild）",
             "- /tag_count [N]：设置每条消息最多补标签数（1-10；留空查看当前值）",
@@ -2164,6 +2280,9 @@ def run_bot() -> None:
         if chat is None:
             return
         chat_id = int(chat.id)
+        if str(query.data).startswith('cm:access:'):
+            await access_review.handle_callback(db, query, _load_config_json(), access_review.dispatch_decision)
+            return
         if not _chat_allowed(config, chat_id):
             return
 
@@ -2179,13 +2298,14 @@ def run_bot() -> None:
             "toggle_media",
             "text_purge",
             "tag_update",
+            "tag_list",
             "delete_by_text",
             "tag_add",
             "batch_delete",
             "toggle_source_hide",
             "source_hide_batch",
             "source_hide_all",
-        } or action.startswith("media_filter"):
+        } or action.startswith(("media_filter", "delete_by_text_")):
             if not await _require_admin(update, context):
                 await query.answer("需要管理员权限", show_alert=True)
                 return
@@ -2279,6 +2399,11 @@ def run_bot() -> None:
                 context=context,
             )
             await query.edit_message_text(text="已开始清理纯文字消息。")
+            return
+
+        if action == "tag_list":
+            await query.answer()
+            await _pin_existing_tag_directory(chat_id=chat_id, context=context)
             return
 
         if action == "tag_update":
@@ -2457,16 +2582,22 @@ def run_bot() -> None:
                 user_id=int(getattr(query.from_user, "id", 0) or 0),
                 step="await_confirm",
                 snapshot=_clone_media_filter_settings(settings),
+                message_id=query.message.message_id,
             )
             await query.answer()
             await query.edit_message_text(
                 text=(
                     "确认开始媒体筛选？\n"
                     f"{_format_media_filter_summary(settings)}\n\n"
-                    "说明：大小/时长仅在可获取时判断，缺失则跳过该条件。"
+                    "说明：满足条件的保留，不满足的删除；大小/时长缺失则跳过该条件。\n"
+                    "仅处理确认前历史；跳过置顶、管理及服务消息。模拟模式不会实际删除。"
                 ),
-                reply_markup=_media_filter_confirm_markup(),
+                reply_markup=_media_filter_confirm_markup(media_filter_inputs[chat_id].token),
             )
+            return
+
+        if action == "media_filter_execute":
+            await query.answer("此确认按钮已失效，请从菜单重新开始筛选", show_alert=True)
             return
 
         if action == "media_filter_confirm":
@@ -2474,21 +2605,26 @@ def run_bot() -> None:
             if pending is not None and int(getattr(query.from_user, "id", 0) or 0) != int(pending.user_id):
                 await query.answer("仅限发起人确认", show_alert=True)
                 return
+            if not _valid_menu_confirmation(pending, parts, query):
+                await query.answer("确认已过期，请重新操作", show_alert=True)
+                return
             if pending is None or pending.snapshot is None:
                 await query.answer("请先设置筛选条件", show_alert=True)
                 return
-            if chat_id in media_filter_tasks and not media_filter_tasks[chat_id].done():
+            if chat_id in menu_media.tasks and not menu_media.tasks[chat_id].done():
                 await query.answer("已有筛选任务在运行", show_alert=True)
                 return
             media_filter_inputs.pop(chat_id, None)
             await query.answer()
-            await _start_media_filter(
+            started = await _start_media_filter(
                 chat_id=chat_id,
                 chat_username=getattr(chat, "username", None),
                 settings=pending.snapshot,
                 context=context,
+                upper_id=None,
+                user_id=pending.user_id,
             )
-            await query.edit_message_text(text="已开始媒体筛选。")
+            await query.edit_message_text(text="媒体筛选任务已提交，停止：/tag_stop" if started else "已有媒体任务在运行，请先停止或等待完成。")
             return
 
         if action == "media_filter_cancel":
@@ -2506,18 +2642,23 @@ def run_bot() -> None:
             if pending is not None and int(getattr(query.from_user, "id", 0) or 0) != int(pending.user_id):
                 await query.answer("仅限发起人确认", show_alert=True)
                 return
+            if not _valid_menu_confirmation(pending, parts, query):
+                await query.answer("确认已过期，请重新操作", show_alert=True)
+                return
             if pending is None or not pending.keyword:
                 await query.answer("请先输入要删除的文本", show_alert=True)
                 return
             delete_by_text_inputs.pop(chat_id, None)
             await query.answer()
-            await _start_delete_by_text(
+            started = await _start_delete_by_text(
                 chat_id=chat_id,
                 chat_username=getattr(chat, "username", None),
                 keyword=pending.keyword,
                 context=context,
+                upper_id=None,
+                user_id=pending.user_id,
             )
-            await query.edit_message_text(text="已开始删除包含指定文本的消息。")
+            await query.edit_message_text(text="媒体说明文字删除任务已提交，停止：/tag_stop" if started else "已有媒体任务在运行，请先停止或等待完成。")
             return
 
         if action == "batch_delete_confirm":
@@ -2721,9 +2862,12 @@ def run_bot() -> None:
         max_tags: int,
         context: ContextTypes.DEFAULT_TYPE,
         target_chat: str | None,
+        followup: bool = False,
     ) -> None:
         if chat_id in tag_tasks and not tag_tasks[chat_id].done():
             await context.bot.send_message(chat_id=chat_id, text="已有标签目录任务在运行，请稍后再试")
+            if followup:
+                raise RuntimeError('已有标签目录任务，后续目录步骤待核对')
             return
 
         state = TagSummaryState(started_at=int(time.time()), limit=limit, max_tags=max_tags)
@@ -2766,16 +2910,30 @@ def run_bot() -> None:
         async def runner() -> None:
             pin_error: str | None = None
             try:
-                async with telethon_lock:
-                    result = await run_tag_scan(
-                        chat=target_chat,
-                        bot_chat_id=chat_id,
-                        bot_chat_username=chat_username,
-                        limit=limit,
-                        reverse=True,
-                        interactive=False,
-                        progress_cb=progress_cb,
-                    )
+                if _unified_owns(chat_id):
+                    from app.services.source_cleanup import dispatch_owned_session
+
+                    async def owned_scan(client, entity, runtime):
+                        counts: dict[str, int] = {}
+                        scanned = 0
+                        async for message in client.iter_messages(entity, limit=limit or None, reverse=True):
+                            scanned += 1
+                            for tag in _extract_hashtags_telethon(message.message or '', message.entities):
+                                counts[tag] = counts.get(tag, 0) + 1
+                        return TagScanResult(scanned=scanned, tag_counts=counts, total_tags=sum(counts.values()))
+
+                    result = await dispatch_owned_session(chat_id, owned_scan)
+                else:
+                    async with telethon_lock:
+                        result = await run_tag_scan(
+                            chat=target_chat,
+                            bot_chat_id=chat_id,
+                            bot_chat_username=chat_username,
+                            limit=limit,
+                            reverse=True,
+                            interactive=False,
+                            progress_cb=progress_cb,
+                        )
 
                 alias_map = await _sync_tag_aliases(chat_id)
                 tag_counts = _apply_tag_aliases_to_counts(result.tag_counts, alias_map)
@@ -2813,6 +2971,12 @@ def run_bot() -> None:
                             text=text,
                             parse_mode="HTML",
                         )
+                    )
+
+                async with db_lock:
+                    db.set_setting(
+                        _chat_setting_key(chat_id, "tags_pin_directory_ids"),
+                        ",".join(str(msg.message_id) for msg in sent_messages),
                     )
 
                 pinned_ids: list[int] = []
@@ -2855,11 +3019,15 @@ def run_bot() -> None:
                 else:
                     done += "\n已置顶目录消息"
                 await finalize(done)
+                if followup and pin_error:
+                    raise RuntimeError('目录已发布但置顶未全部成功')
             except asyncio.CancelledError:
                 state.running = False
                 await finalize(
                     f"标签目录生成已取消：scanned={state.scanned} unique_tags={state.unique_tags} total_tags={state.total_tags}"
                 )
+                if followup:
+                    raise
                 return
             except Exception as exc:  # noqa: BLE001
                 state.running = False
@@ -2868,6 +3036,8 @@ def run_bot() -> None:
                     f"标签目录生成失败：{_telethon_error_text(exc)}\n"
                     f"scanned={state.scanned} unique_tags={state.unique_tags} total_tags={state.total_tags}"
                 )
+                if followup:
+                    raise
             finally:
                 tag_tasks.pop(chat_id, None)
 
@@ -2875,6 +3045,8 @@ def run_bot() -> None:
             tag_tasks[chat_id] = context.application.create_task(runner())
         else:
             tag_tasks[chat_id] = asyncio.create_task(runner())
+        if followup:
+            await tag_tasks[chat_id]
 
     async def _cmd_session_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await _ensure_private_chat(update, context):
@@ -3692,7 +3864,27 @@ def run_bot() -> None:
         chat_username: str | None,
         limit: int,
         context: ContextTypes.DEFAULT_TYPE,
+        directory_after_success: bool = False,
     ) -> None:
+        if _unified_owns(chat_id):
+            from app.services.source_cleanup import dispatch_owned_session
+
+            async def submit_tags(client, entity, runtime):
+                job_id = runtime.submit(chat_id, operation_scope="tags", limit=limit)
+                if directory_after_success:
+                    _queue_tag_directory_followup(runtime.db, job_id=job_id, chat_id=chat_id, chat_username=chat_username)
+                return job_id
+
+            try:
+                job = await dispatch_owned_session(chat_id, submit_tags)
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=f"标签及媒体登记任务已提交：{job}。所有扫描媒体都会登记；进度与停止操作请在任务中心查看。",
+                )
+            except Exception as exc:
+                log.exception("tag_build_submit_failed chat=%s", chat_id)
+                await context.bot.send_message(chat_id=chat_id, text=f"标签任务未启动：{type(exc).__name__}")
+            return
         if chat_id in tag_build_tasks and not tag_build_tasks[chat_id].done():
             await context.bot.send_message(chat_id=chat_id, text="已有 tag_build 任务在运行，请稍后再试")
             return
@@ -3765,6 +3957,7 @@ def run_bot() -> None:
                             tag_counts = {tag: count for tag, count in db.list_tag_counts(chat_id=chat_id)}
                             db_keywords = db.list_text_block_keywords()
                             raw_tag_count = db.get_setting(_chat_setting_key(chat_id, "tag_count"))
+                            migrate_text_blacklist(db, chat_id)
                             raw_blacklist = db.get_setting(_media_blacklist_key(chat_id))
 
                         block_keywords = _collect_text_block_keywords(chat_id=chat_id, db_keywords=db_keywords)
@@ -3784,6 +3977,16 @@ def run_bot() -> None:
                             if not media_msgs:
                                 state.skipped += len(messages)
                                 return
+
+                            # Index every complete media unit before tag-only skips.
+                            from tg_media_dedupe_bot.source_cleanup_store import CleanupStore, unit
+                            async with db_lock:
+                                CleanupStore(db).observation(int(me.id), chat_id, unit(media_msgs), 'observed', 'tags-v1')
+                                for observed in media_msgs:
+                                    db.record_message_tags(
+                                        account_id=int(me.id), chat_id=chat_id, message_id=int(observed.id),
+                                        tags=_extract_hashtags_telethon(str(getattr(observed, 'message', '') or ''), getattr(observed, 'entities', None)),
+                                    )
 
                             if blacklist:
                                 blocked_msgs: list[tuple[Any, str]] = []
@@ -3842,7 +4045,7 @@ def run_bot() -> None:
                             mapped = _apply_tag_aliases(tags, alias_map) if tags else []
                             if mapped:
                                 async with db_lock:
-                                    db.record_tags(chat_id=chat_id, tags=mapped)
+                                    db.record_message_tags(account_id=int(me.id), chat_id=chat_id, message_id=int(caption_msg.id), tags=mapped)
                                 for tag in mapped:
                                     tag_counts[tag] = tag_counts.get(tag, 0) + 1
                                 tag_counts_dirty = True
@@ -3854,12 +4057,8 @@ def run_bot() -> None:
                             base_text = _strip_hashtags(caption_text)
                             cleaned = _apply_text_block(base_text, block_keywords)
                             needed = max(tag_count - len(mapped), 0)
-                            if needed <= 0:
-                                state.skipped += len(media_msgs)
-                                return
-
                             matched = _match_tags_excluding(cleaned, tag_counts_list, max_tags=needed, exclude=mapped)
-                            if not matched:
+                            if not matched and mapped == tags:
                                 state.skipped += len(media_msgs)
                                 return
 
@@ -4017,6 +4216,18 @@ def run_bot() -> None:
         if update.effective_chat is None:
             return
         chat_id = int(update.effective_chat.id)
+        if _unified_owns(chat_id):
+            async with db_lock:
+                row = db._conn.execute(
+                    "SELECT job_id,status,scanned,acted,failed FROM jobs WHERE chat_id=? AND task_type='source_cleanup' "
+                    "AND json_extract(payload_json,'$.operation_scope')='tags' ORDER BY created_at DESC LIMIT 1",
+                    (chat_id,),
+                ).fetchone()
+            await context.bot.send_message(chat_id=chat_id, text=(
+                f"标签任务 {row['job_id']}：{row['status']}，已扫描 {row['scanned']}，已改写 {row['acted']}，待核对/失败 {row['failed']}"
+                if row else "当前无标签任务"
+            ))
+            return
         state = tag_build_states.get(chat_id)
         if state is None:
             await context.bot.send_message(chat_id=chat_id, text="当前无 tag_build 任务")
@@ -4035,6 +4246,25 @@ def run_bot() -> None:
         if update.effective_chat is None:
             return
         chat_id = int(update.effective_chat.id)
+        if _unified_owns(chat_id):
+            if not await _require_admin(update, context):
+                await context.bot.send_message(chat_id=chat_id, text="需要管理员权限")
+                return
+            from app.services.source_cleanup import dispatch_owned_session
+
+            async def stop_tags(client, entity, runtime):
+                rows = runtime.db._conn.execute(
+                    "SELECT job_id FROM jobs WHERE chat_id=? AND task_type='source_cleanup' "
+                    "AND json_extract(payload_json,'$.operation_scope')='tags' "
+                    "AND status IN ('pending','running','retry_wait','paused')", (chat_id,),
+                ).fetchall()
+                for row in rows:
+                    runtime.control(row['job_id'], 'cancel')
+                return len(rows)
+
+            count = await dispatch_owned_session(chat_id, stop_tags)
+            await context.bot.send_message(chat_id=chat_id, text=f"已停止 {count} 个标签任务；在途动作将安全收尾。")
+            return
         task = tag_build_tasks.get(chat_id)
         if task is None or task.done():
             await context.bot.send_message(chat_id=chat_id, text="当前无 tag_build 任务")
@@ -4205,6 +4435,24 @@ def run_bot() -> None:
         context: ContextTypes.DEFAULT_TYPE,
         after_success: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
+        if _unified_owns(chat_id):
+            if limit:
+                await context.bot.send_message(chat_id=chat_id,text='媒体归并需要完整历史上下文，请使用 /tag_rebuild all；未启动局部删除。')
+                return
+            from app.services.source_cleanup import dispatch_owned_session
+            async def submit_rebuild(client,entity,runtime):
+                rid=runtime.media.preview(chat_id,{'rebuild_tags':True,'match_mode':'approximate'})
+                runtime.media.execute(rid,chat_id=chat_id)
+                if after_success is not None:
+                    _queue_tag_directory_followup(runtime.db,job_id=rid,chat_id=chat_id,chat_username=chat_username)
+                return rid
+            try:
+                rid=await dispatch_owned_session(chat_id,submit_rebuild)
+                await context.bot.send_message(chat_id=chat_id,text=f'Tag Rebuild + 媒体文件去重已提交：{rid}。元数据近似匹配（不下载媒体）→标签合并→删除核验→二次复扫；使用 /media_dedupe status 查看。')
+            except Exception as exc:
+                log.exception('media_tag_rebuild_submit_failed chat=%s',chat_id)
+                await context.bot.send_message(chat_id=chat_id,text=f'未启动：{type(exc).__name__}；请在媒体文件去重页面查看接入和权限。')
+            return
         if chat_id in tag_rebuild_tasks and not tag_rebuild_tasks[chat_id].done():
             await context.bot.send_message(chat_id=chat_id, text="已有 tag_rebuild 任务在运行，请稍后再试")
             return
@@ -4255,8 +4503,8 @@ def run_bot() -> None:
 
                 async with telethon_lock:
                     client = TelegramClient(config.tg_session, config.tg_api_id, config.tg_api_hash)
-                    await client.connect()
                     try:
+                        await client.connect()
                         authorized = await client.is_user_authorized()
                         if not authorized:
                             raise RuntimeError("未检测到 Telethon 用户账号 session：请先在私聊执行 /session_login 完成授权")
@@ -4277,6 +4525,7 @@ def run_bot() -> None:
                             tag_counts = {tag: count for tag, count in db.list_tag_counts(chat_id=chat_id)}
                             db_keywords = db.list_text_block_keywords()
                             raw_tag_count = db.get_setting(_chat_setting_key(chat_id, "tag_count"))
+                            migrate_text_blacklist(db, chat_id)
                             raw_blacklist = db.get_setting(_media_blacklist_key(chat_id))
 
                         block_keywords = _collect_text_block_keywords(chat_id=chat_id, db_keywords=db_keywords)
@@ -4295,6 +4544,16 @@ def run_bot() -> None:
                             if not media_msgs:
                                 state.skipped += len(messages)
                                 return
+
+                            # Index every complete media unit before tag-only skips.
+                            from tg_media_dedupe_bot.source_cleanup_store import CleanupStore, unit
+                            async with db_lock:
+                                CleanupStore(db).observation(int(me.id), chat_id, unit(media_msgs), 'observed', 'tags-v1')
+                                for observed in media_msgs:
+                                    db.record_message_tags(
+                                        account_id=int(me.id), chat_id=chat_id, message_id=int(observed.id),
+                                        tags=_extract_hashtags_telethon(str(getattr(observed, 'message', '') or ''), getattr(observed, 'entities', None)),
+                                    )
 
                             if blacklist:
                                 blocked_msgs: list[tuple[Any, str]] = []
@@ -4356,7 +4615,7 @@ def run_bot() -> None:
                             cleaned = _apply_text_block(base_text, block_keywords)
                             if mapped:
                                 async with db_lock:
-                                    db.record_tags(chat_id=chat_id, tags=mapped)
+                                    db.record_message_tags(account_id=int(me.id), chat_id=chat_id, message_id=int(caption_msg.id), tags=mapped)
                                 for tag in mapped:
                                     tag_counts[tag] = tag_counts.get(tag, 0) + 1
                                 tag_counts_dirty = True
@@ -4485,7 +4744,14 @@ def run_bot() -> None:
 
                         await flush_group()
                     finally:
-                        await client.disconnect()
+                        try:
+                            await client.disconnect()
+                        except Exception:
+                            log.exception("tag_rebuild_disconnect_failed chat=%s", chat_id)
+                            try:
+                                client.session.close()
+                            except Exception:
+                                log.exception("tag_rebuild_session_close_failed chat=%s", chat_id)
 
                 state.running = False
                 await finalize(
@@ -4513,6 +4779,7 @@ def run_bot() -> None:
             except Exception as exc:  # noqa: BLE001
                 state.running = False
                 state.last_error = str(exc)
+                log.exception("tag_rebuild_failed chat=%s scanned=%s session=%s", chat_id, state.scanned, config.tg_session)
                 await finalize(
                     "tag_rebuild 失败："
                     f"{_telethon_error_text(exc)}\n"
@@ -4536,7 +4803,7 @@ def run_bot() -> None:
         if not await _require_admin(update, context):
             await context.bot.send_message(chat_id=chat_id, text="需要管理员权限")
             return
-        limit = max(0, int(config.tag_build_limit))
+        limit = 0 if _unified_owns(chat_id) else max(0, int(config.tag_build_limit))
         if context.args:
             token = context.args[0].strip().lower()
             if token == "all":
@@ -4553,6 +4820,41 @@ def run_bot() -> None:
             limit=limit,
             context=context,
         )
+
+    async def _cmd_media_dedupe(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.effective_chat is None:return
+        reply_chat=int(update.effective_chat.id)
+        args=list(context.args or [])
+        action=args.pop(0).lower() if args else 'status'
+        private=str(getattr(update.effective_chat,'type','')).lower()=='private'
+        if private:
+            if not await _ensure_controller(update,context):return
+            if not args or not args[-1].lstrip('-').isdigit():
+                await context.bot.send_message(chat_id=reply_chat,text='私聊用法：/media_dedupe preview|run|status 群ID；execute|pause|resume|cancel 任务ID 群ID')
+                return
+            chat_id=int(args.pop())
+        else:
+            chat_id=reply_chat
+            if not await _require_admin(update,context):
+                await context.bot.send_message(chat_id=reply_chat,text='需要管理员权限')
+                return
+        if not _chat_allowed(config,chat_id):
+            await context.bot.send_message(chat_id=reply_chat,text='目标群不在允许范围')
+            return
+        if action not in {'preview','run','status','execute','pause','resume','cancel'}:
+            await context.bot.send_message(chat_id=reply_chat,text='用法：/media_dedupe preview|run|status；execute|pause|resume|cancel 任务ID')
+            return
+        from app.services.media_dedup_adapter import media_command
+        try:
+            r=await media_command(chat_id,action,args[0] if args else None)
+            await context.bot.send_message(chat_id=reply_chat,text=(
+                f"媒体文件去重 · {chat_id}\n任务：{r.get('run_id','无')}\n状态：{r['status']} / {r.get('phase','')}\n"
+                f"扫描 {r.get('scanned',0)} · 匹配方式 {r.get('match_mode','exact')} · 元数据资源 {r.get('approximate_resources',0)}\n"
+                f"已核验删除 {r.get('verified_deletions',0)} · 待处理 {r.get('pending_actions',0)}\n"
+                f"复扫 {r.get('rescan_scanned',0)} · 剩余可归并 {r.get('remaining_duplicates','未验收')}\n"
+                f"{r.get('last_error','')}"))
+        except (ValueError,RuntimeError) as exc:
+            await context.bot.send_message(chat_id=reply_chat,text=f'未执行：{exc}')
 
     async def _cmd_tag_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if update.effective_chat is None:
@@ -4716,164 +5018,19 @@ def run_bot() -> None:
             context=context,
         )
 
-    async def _start_media_filter(
-        *,
-        chat_id: int,
-        chat_username: str | None,
-        settings: MediaFilterSettings,
-        context: ContextTypes.DEFAULT_TYPE,
-    ) -> None:
-        if chat_id in media_filter_tasks and not media_filter_tasks[chat_id].done():
-            await context.bot.send_message(chat_id=chat_id, text="已有媒体筛选任务在运行，请稍后再试")
-            return
-
-        state = MediaFilterState(started_at=int(time.time()), last_progress_at=int(time.time()))
-        media_filter_states[chat_id] = state
-
-        start_text = "开始媒体筛选：target=" + str(chat_username or chat_id) + "\n" + _format_media_filter_summary(settings)
-        progress_msg = await context.bot.send_message(chat_id=chat_id, text=start_text)
-        state.progress_message_id = int(progress_msg.message_id)
-
-        async def progress_cb() -> None:
-            now = int(time.time())
-            if state.progress_message_id is None:
-                return
-            if now - state.last_progress_at < 3:
-                return
-            state.last_progress_at = now
-            try:
-                await context.bot.edit_message_text(
-                    chat_id=chat_id,
-                    message_id=state.progress_message_id,
-                    text=(
-                        "筛选中："
-                        f"scanned={state.scanned} deleted={state.deleted} "
-                        f"kept={state.kept} failed={state.failed}"
-                    ),
-                )
-            except Exception:  # noqa: BLE001
-                pass
-
-        async def finalize(summary: str) -> None:
-            if state.progress_message_id is not None:
-                try:
-                    await context.bot.delete_message(chat_id=chat_id, message_id=state.progress_message_id)
-                except Exception:  # noqa: BLE001
-                    pass
-                state.progress_message_id = None
-            await _send_message_with_retry(context, chat_id=chat_id, text=summary)
-
-        async def runner() -> None:
-            try:
-                if config.tg_api_id is None or not config.tg_api_hash:
-                    raise RuntimeError("媒体筛选需要 TG_API_ID/TG_API_HASH")
-                try:
-                    from telethon import TelegramClient  # type: ignore
-                except Exception as exc:  # noqa: BLE001
-                    raise RuntimeError("缺少 Telethon 依赖：请先 pip install -r requirements-scan.txt") from exc
-
-                async with telethon_lock:
-                    client = TelegramClient(config.tg_session, config.tg_api_id, config.tg_api_hash)
-                    await client.connect()
-                    try:
-                        authorized = await client.is_user_authorized()
-                        if not authorized:
-                            raise RuntimeError("未检测到 Telethon 用户账号 session：请先在私聊执行 /session_login 完成授权")
-                        me = await client.get_me()
-                        if getattr(me, "bot", False):
-                            raise RuntimeError("当前 TG_SESSION 为 bot 账号，无法执行筛选")
-
-                        entity = await _resolve_entity_telethon(
-                            client,
-                            chat=None,
-                            bot_chat_id=chat_id,
-                            bot_chat_username=chat_username,
-                            allow_dialog_lookup=True,
-                        )
-
-                        async for msg in client.iter_messages(entity, limit=None, reverse=True):
-                            if msg is None or msg.id is None:
-                                state.scanned += 1
-                                state.kept += 1
-                                await progress_cb()
-                                continue
-                            state.scanned += 1
-                            if getattr(msg, "action", None) is not None:
-                                state.kept += 1
-                                await progress_cb()
-                                continue
-
-                            has_media = getattr(msg, "photo", None) is not None or getattr(msg, "document", None) is not None
-                            if not has_media:
-                                if not settings.include_text:
-                                    state.kept += 1
-                                    await progress_cb()
-                                    continue
-                                text = str(getattr(msg, "message", "") or "")
-                                if not text:
-                                    state.kept += 1
-                                    await progress_cb()
-                                    continue
-                                media_type = "text"
-                                size_bytes = None
-                                duration_sec = None
-                                is_text = True
-                            else:
-                                media_type = _telethon_media_type(msg) or "document"
-                                size_bytes = _telethon_media_size(msg)
-                                duration_sec = _telethon_media_duration(msg)
-                                is_text = False
-
-                            if _media_filter_matches(
-                                settings,
-                                media_type=media_type,
-                                is_text=is_text,
-                                size_bytes=size_bytes,
-                                duration_sec=duration_sec,
-                            ):
-                                state.kept += 1
-                                await progress_cb()
-                                continue
-
-                            try:
-                                await client.delete_messages(entity, [int(msg.id)])
-                                state.deleted += 1
-                            except Exception:  # noqa: BLE001
-                                state.failed += 1
-                            await progress_cb()
-                    finally:
-                        await client.disconnect()
-
-                state.running = False
-                await finalize(
-                    "媒体筛选完成："
-                    f"scanned={state.scanned} deleted={state.deleted} "
-                    f"kept={state.kept} failed={state.failed}"
-                )
-            except asyncio.CancelledError:
-                state.running = False
-                await finalize(
-                    "媒体筛选已取消："
-                    f"scanned={state.scanned} deleted={state.deleted} "
-                    f"kept={state.kept} failed={state.failed}"
-                )
-                return
-            except Exception as exc:  # noqa: BLE001
-                state.running = False
-                state.last_error = str(exc)
-                await finalize(
-                    "媒体筛选失败："
-                    f"{_telethon_error_text(exc)}\n"
-                    f"scanned={state.scanned} deleted={state.deleted} "
-                    f"kept={state.kept} failed={state.failed}"
-                )
-            finally:
-                media_filter_tasks.pop(chat_id, None)
-
-        if hasattr(context.application, "create_task"):
-            media_filter_tasks[chat_id] = context.application.create_task(runner())
-        else:
-            media_filter_tasks[chat_id] = asyncio.create_task(runner())
+    async def _start_media_filter(*, chat_id, chat_username, settings, context, upper_id, user_id) -> bool:
+        def matches(msg):
+            if _menu_media_protected(msg):
+                return False
+            has_media = getattr(msg, 'photo', None) is not None or getattr(msg, 'document', None) is not None
+            if not has_media and (not settings.include_text or not getattr(msg, 'message', '')):
+                return False
+            return not _media_filter_matches(settings,
+                media_type=(_telethon_media_type(msg) or 'document') if has_media else 'text',
+                is_text=not has_media, size_bytes=_telethon_media_size(msg),
+                duration_sec=_telethon_media_duration(msg))
+        return menu_media.start(chat_id=chat_id, chat_username=chat_username, upper_id=upper_id,
+            label='媒体筛选', matches=matches, context=context, user_id=user_id, preserve_captions=True)
 
     async def _start_batch_delete(
         *,
@@ -4995,146 +5152,15 @@ def run_bot() -> None:
         else:
             batch_delete_tasks[chat_id] = asyncio.create_task(runner())
 
-    async def _start_delete_by_text(
-        *,
-        chat_id: int,
-        chat_username: str | None,
-        keyword: str,
-        context: ContextTypes.DEFAULT_TYPE,
-    ) -> None:
-        if chat_id in delete_by_text_tasks and not delete_by_text_tasks[chat_id].done():
-            await context.bot.send_message(chat_id=chat_id, text="已有删除任务在运行，请稍后再试")
-            return
-        keyword = keyword.strip()
-        if not keyword:
-            await context.bot.send_message(chat_id=chat_id, text="请输入非空文本")
-            return
-
-        display_keyword = keyword if len(keyword) <= 200 else keyword[:200] + "…"
-        state = DeleteByTextState(
-            started_at=int(time.time()),
-            keyword=keyword,
-            last_progress_at=int(time.time()),
-        )
-        delete_by_text_states[chat_id] = state
-
-        start_text = f"开始删除特定媒体：target={chat_username or chat_id} 关键词={display_keyword}"
-        progress_msg = await context.bot.send_message(chat_id=chat_id, text=start_text)
-        state.progress_message_id = int(progress_msg.message_id)
-
-        async def progress_cb() -> None:
-            now = int(time.time())
-            if state.progress_message_id is None:
-                return
-            if now - state.last_progress_at < 3:
-                return
-            state.last_progress_at = now
-            try:
-                await context.bot.edit_message_text(
-                    chat_id=chat_id,
-                    message_id=state.progress_message_id,
-                    text=(
-                        f"删除中：scanned={state.scanned} deleted={state.deleted} "
-                        f"failed={state.failed} 关键词={display_keyword}"
-                    ),
-                )
-            except Exception:  # noqa: BLE001
-                pass
-
-        async def finalize(summary: str) -> None:
-            if state.progress_message_id is not None:
-                try:
-                    await context.bot.delete_message(chat_id=chat_id, message_id=state.progress_message_id)
-                except Exception:  # noqa: BLE001
-                    pass
-                state.progress_message_id = None
-            await _send_message_with_retry(context, chat_id=chat_id, text=summary)
-
-        async def runner() -> None:
-            try:
-                if config.tg_api_id is None or not config.tg_api_hash:
-                    raise RuntimeError("删除特定媒体需要 TG_API_ID/TG_API_HASH")
-                try:
-                    from telethon import TelegramClient  # type: ignore
-                except Exception as exc:  # noqa: BLE001
-                    raise RuntimeError("缺少 Telethon 依赖：请先 pip install -r requirements-scan.txt") from exc
-
-                keyword_folded = keyword.casefold()
-
-                async with telethon_lock:
-                    client = TelegramClient(config.tg_session, config.tg_api_id, config.tg_api_hash)
-                    await client.connect()
-                    try:
-                        authorized = await client.is_user_authorized()
-                        if not authorized:
-                            raise RuntimeError("未检测到 Telethon 用户账号 session：请先在私聊执行 /session_login 完成授权")
-                        me = await client.get_me()
-                        if getattr(me, "bot", False):
-                            raise RuntimeError("当前 TG_SESSION 为 bot 账号，无法执行删除")
-
-                        entity = await _resolve_entity_telethon(
-                            client,
-                            chat=None,
-                            bot_chat_id=chat_id,
-                            bot_chat_username=chat_username,
-                            allow_dialog_lookup=True,
-                        )
-
-                        async for msg in client.iter_messages(entity, limit=None, reverse=True):
-                            if msg is None or msg.id is None:
-                                state.scanned += 1
-                                await progress_cb()
-                                continue
-                            state.scanned += 1
-                            if getattr(msg, "action", None) is not None:
-                                await progress_cb()
-                                continue
-                            text = str(getattr(msg, "message", "") or "")
-                            if not text:
-                                await progress_cb()
-                                continue
-                            if getattr(msg, "media", None) is None:
-                                await progress_cb()
-                                continue
-                            if keyword_folded not in text.casefold():
-                                await progress_cb()
-                                continue
-                            try:
-                                await client.delete_messages(entity, [int(msg.id)])
-                                state.deleted += 1
-                            except Exception:  # noqa: BLE001
-                                state.failed += 1
-                            await progress_cb()
-                    finally:
-                        await client.disconnect()
-
-                state.running = False
-                await finalize(
-                    "删除完成："
-                    f"scanned={state.scanned} deleted={state.deleted} failed={state.failed}"
-                )
-            except asyncio.CancelledError:
-                state.running = False
-                await finalize(
-                    "删除已取消："
-                    f"scanned={state.scanned} deleted={state.deleted} failed={state.failed}"
-                )
-                return
-            except Exception as exc:  # noqa: BLE001
-                state.running = False
-                state.last_error = str(exc)
-                await finalize(
-                    "删除失败："
-                    f"{_telethon_error_text(exc)}\n"
-                    f"scanned={state.scanned} deleted={state.deleted} failed={state.failed}"
-                )
-            finally:
-                delete_by_text_tasks.pop(chat_id, None)
-
-        if hasattr(context.application, "create_task"):
-            delete_by_text_tasks[chat_id] = context.application.create_task(runner())
-        else:
-            delete_by_text_tasks[chat_id] = asyncio.create_task(runner())
+    async def _start_delete_by_text(*, chat_id, chat_username, keyword, context, upper_id, user_id) -> bool:
+        folded = keyword.strip().casefold()
+        if not folded:
+            return False
+        def matches(msg):
+            return bool(not _menu_media_protected(msg) and getattr(msg, 'media', None) is not None
+                        and folded in str(getattr(msg, 'message', '') or '').casefold())
+        return menu_media.start(chat_id=chat_id, chat_username=chat_username, upper_id=upper_id,
+            label='删除特定媒体', matches=matches, context=context, user_id=user_id)
 
     async def _cmd_tag_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if update.effective_chat is None:
@@ -5146,7 +5172,23 @@ def run_bot() -> None:
             await context.bot.send_message(chat_id=chat_id, text="需要管理员权限")
             return
 
+        if menu_media.cancel(chat_id):
+            await context.bot.send_message(chat_id=chat_id, text="已请求停止媒体任务，请以最终统计为准；已提交的删除请求可能需要核验。")
+            return
+
         stopped: list[str] = []
+
+        if _unified_owns(chat_id):
+            from app.services.source_cleanup import dispatch_owned_session
+            async def stop_media(client,entity,runtime):
+                count=0
+                for run in runtime.media.list_runs(chat_id):
+                    if run['status'] in {'running','pending','retry_wait','preview_ready','paused','canary_paused'}:
+                        runtime.media.control(run['run_id'],'cancel',chat_id=chat_id)
+                        count+=1
+                return count
+            if await dispatch_owned_session(chat_id,stop_media):
+                stopped.append('media_dedupe / tag_rebuild')
 
         task = scan_tasks.get(chat_id)
         if task is not None and not task.done():
@@ -5182,6 +5224,12 @@ def run_bot() -> None:
         delete: bool,
         context: ContextTypes.DEFAULT_TYPE,
     ) -> None:
+        if _unified_owns(chat_id):
+            if target_chat:
+                await context.bot.send_message(chat_id=chat_id, text="请在来源清洗中心选择具体管理群组。")
+            else:
+                await _start_source_hide(chat_id, context)
+            return
         if chat_id in scan_tasks and not scan_tasks[chat_id].done():
             await context.bot.send_message(chat_id=chat_id, text="已有扫描任务在运行，可用 /scan_status 查看或 /scan_stop 终止")
             return
@@ -5371,6 +5419,86 @@ def run_bot() -> None:
         task.cancel()
         await context.bot.send_message(chat_id=chat_id, text="已请求取消扫描")
 
+    tag_list_locks: dict[int, asyncio.Lock] = {}
+
+    async def _pin_existing_tag_directory(*, chat_id: int, context: ContextTypes.DEFAULT_TYPE) -> None:
+        async with tag_list_locks.setdefault(chat_id, asyncio.Lock()):
+            if chat_id in tag_tasks and not tag_tasks[chat_id].done():
+                await context.bot.send_message(chat_id=chat_id, text="已有标签目录任务在运行，请稍后再试")
+                return
+            key = _chat_setting_key(chat_id, "tags_pin_directory_ids")
+            async with db_lock:
+                raw = db.get_setting(key) or db.get_setting(_chat_setting_key(chat_id, "tags_pin_pinned_ids")) or ""
+            message_ids = sorted({int(value) for value in raw.split(",") if value.strip().isdigit() and int(value) > 0})
+            try:
+                if not message_ids:
+                    alias_map = await _sync_tag_aliases(chat_id)
+                    async with db_lock:
+                        counts = dict(db.list_tag_counts(chat_id=chat_id))
+                    counts = _apply_tag_aliases_to_counts(counts, alias_map)
+                    group_order, group_tags = _sync_tag_groups(
+                        chat_id=chat_id, alias_map=alias_map,
+                        tags_by_count=sorted(counts, key=lambda tag: (-counts[tag], tag)),
+                    )
+                    for tags in group_tags.values():
+                        for tag in tags:
+                            counts.setdefault(tag, 0)
+                    if not counts:
+                        await context.bot.send_message(chat_id=chat_id, text="暂无已生成的标签目录或标签库，请先添加标签或使用 /tags_pin 生成目录")
+                        return
+                    display_lines, _ = _build_group_lines(
+                        tags_by_count=sorted(counts, key=lambda tag: (-counts[tag], tag)),
+                        group_order=group_order, group_tags=group_tags, max_tags=0,
+                    )
+                    texts, _ = _build_tag_directory_texts(
+                        result=TagScanResult(scanned=0, tag_counts=counts, total_tags=sum(counts.values())),
+                        max_tags=0, generated_at=int(time.time()), display_lines=display_lines,
+                    )
+                    try:
+                        for text in texts:
+                            msg = await context.bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
+                            message_ids.append(int(msg.message_id))
+                    except Exception:
+                        for message_id in message_ids:
+                            try:
+                                await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
+                            except Exception:
+                                log.exception("tag_list_partial_directory_cleanup_failed chat=%s msg=%s", chat_id, message_id)
+                        raise
+                    async with db_lock:
+                        db.set_setting(key, ",".join(map(str, message_ids)))
+                errors = []
+                for message_id in reversed(message_ids):
+                    try:
+                        await context.bot.pin_chat_message(
+                            chat_id=chat_id, message_id=message_id, disable_notification=True,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(f"{message_id}: {_telethon_error_text(exc)}")
+                if errors:
+                    await context.bot.send_message(
+                        chat_id=chat_id,
+                        text="目录置顶未全部成功：" + "；".join(errors[:3])
+                        + "\n请检查机器人置顶权限；若原目录已删除，请用 /tags_pin 重新生成。",
+                    )
+                    return
+                async with db_lock:
+                    db.set_setting(_chat_setting_key(chat_id, "tags_pin_pinned_ids"), ",".join(map(str, message_ids)))
+                await context.bot.send_message(chat_id=chat_id, text=f"已置顶标签目录（{len(message_ids)} 条），未扫描或重写历史消息")
+            except Exception as exc:  # noqa: BLE001
+                await context.bot.send_message(chat_id=chat_id, text=f"置顶目录失败：{_telethon_error_text(exc)}")
+
+    async def _cmd_tag_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.effective_chat is None:
+            return
+        chat_id = int(update.effective_chat.id)
+        if not _chat_allowed(config, chat_id):
+            return
+        if not await _require_admin(update, context):
+            await context.bot.send_message(chat_id=chat_id, text="需要管理员权限")
+            return
+        await _pin_existing_tag_directory(chat_id=chat_id, context=context)
+
     async def _cmd_tags_pin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if update.effective_chat is None:
             return
@@ -5443,6 +5571,10 @@ def run_bot() -> None:
             )
             return
 
+        if _unified_owns(chat_id):
+            await context.bot.send_message(chat_id=chat_id, text="旧删除队列已隔离，请在来源清洗中心处理用户账号任务。")
+            return
+
         result = await process_pending_deletions(
             db=db,
             bot=context.bot,
@@ -5465,6 +5597,8 @@ def run_bot() -> None:
             return
         chat_id = int(message.chat.id)
         if not _chat_allowed(config, chat_id):
+            return
+        if protection_reason(message, bot_id=bot_id_from_token(config.bot_token), bot_username=context.bot.username or ''):
             return
         if is_bot_forwarding_source(chat_id):
             return
@@ -5527,13 +5661,17 @@ def run_bot() -> None:
                     if not keyword:
                         await context.bot.send_message(chat_id=chat_id, text="请输入非空文本")
                         return
+                    if len(keyword) > 1000:
+                        await context.bot.send_message(chat_id=chat_id, text="关键词过长，请控制在 1000 字以内")
+                        return
                     pending_input.keyword = keyword
                     pending_input.step = "await_confirm"
-                    await context.bot.send_message(
+                    confirm = await context.bot.send_message(
                         chat_id=chat_id,
-                        text=f"确认删除包含以下文本的消息（不区分大小写）：\n{keyword}",
-                        reply_markup=_delete_by_text_confirm_markup(),
+                        text=f"确认删除媒体说明中包含以下文本的消息（不区分大小写；不删除纯文本，模拟模式不实际删除）：\n{keyword}",
+                        reply_markup=_delete_by_text_confirm_markup(pending_input.token),
                     )
+                    pending_input.message_id = int(confirm.message_id)
                     return
 
         pending_filter = media_filter_inputs.get(chat_id)
@@ -5572,6 +5710,9 @@ def run_bot() -> None:
                     )
                     await _send_media_filter_menu(chat_id=chat_id, context=context)
                     return
+
+        if _unified_owns(chat_id) and getattr(message.chat, "type", "") != "private":
+            return
 
         blacklist = await _effective_media_blacklist(chat_id)
         if "text" in blacklist:
@@ -5612,9 +5753,13 @@ def run_bot() -> None:
 
         if not _chat_allowed(config, item.chat_id):
             return
+        if _unified_owns(item.chat_id):
+            return
         if is_bot_forwarding_source(item.chat_id):
             return
 
+        if protection_reason(message, bot_id=bot_id_from_token(config.bot_token), bot_username=context.bot.username or ''):
+            return
         blacklist = await _effective_media_blacklist(item.chat_id)
         blocked_type = _normalize_media_type(item.media_type)
         if blocked_type and blocked_type in blacklist:
@@ -5746,53 +5891,12 @@ def run_bot() -> None:
                 )
                 return
 
-        try:
-            await context.bot.delete_message(chat_id=item.chat_id, message_id=delete_id)
-        except Exception as exc:  # noqa: BLE001
-            async with db_lock:
-                failure = db.record_deletion_failure(
-                    chat_id=item.chat_id,
-                    message_id=delete_id,
-                    media_key=item.media_key,
-                    reason=decision.reason,
-                    error=str(exc),
-                )
-            log.exception(
-                "delete_failed chat=%s msg=%s category=%s disposition=%s",
-                item.chat_id,
-                delete_id,
-                failure.category,
-                failure.disposition,
-            )
-            return
-
         async with db_lock:
-            db.record_deletion_attempt(
-                chat_id=item.chat_id,
-                message_id=delete_id,
-                media_key=item.media_key,
-                result="success",
-                error=None,
-            )
-            db.remove_pending_deletion(chat_id=item.chat_id, message_id=delete_id)
-            db.record_deletion_event(
-                chat_id=item.chat_id,
-                message_id=delete_id,
-                event_type="delete_succeeded",
-                reason=decision.reason,
-                result="success",
-                detail=None,
-            )
-        log.warning(
-            "deleted chat=%s delete_msg=%s canonical=%s key=%s",
-            item.chat_id,
-            delete_id,
-            decision.canonical_message_id,
-            item.media_key,
-        )
+            review_legacy_deletion(db, item.chat_id, delete_id, decision.reason)
+        log.warning("duplicate_requires_content_review chat=%s msg=%s", item.chat_id, delete_id)
 
     async def _on_startup(application: Application) -> None:
-        nonlocal heartbeat_task
+        nonlocal heartbeat_task, tag_followup_task
         try:
             keywords = _parse_text_block_file(_text_block_global_path())
             log.info("startup_text_block_loaded count=%s", len(keywords))
@@ -5819,12 +5923,14 @@ def run_bot() -> None:
             BotCommand("stats", "查看统计"),
             BotCommand("mode", "查看模式"),
             BotCommand("status", "查看任务状态"),
+            BotCommand("tag_list", "置顶目录（使用已有标签）"),
             BotCommand("tags_pin", "生成标签目录并置顶"),
             BotCommand("tag_pin", "生成标签目录并置顶(别名)"),
             BotCommand("tag_build", "补标签并重发"),
             BotCommand("tag_build_status", "查看tag_build进度"),
             BotCommand("tag_build_stop", "停止tag_build"),
-            BotCommand("tag_rebuild", "历史标签重写"),
+            BotCommand("tag_rebuild", "标签重建并合并媒体去重"),
+            BotCommand("media_dedupe", "媒体文件去重与复扫验收"),
             BotCommand("tag_update", "标签更新"),
             BotCommand("tag_stop", "停止所有任务"),
             BotCommand("tag_count", "设置补标签数量"),
@@ -5873,8 +5979,39 @@ def run_bot() -> None:
             name="telegram-runtime-heartbeat",
         )
 
+        async def publish_directory(value: dict[str, Any]) -> None:
+            context = ContextTypes.DEFAULT_TYPE(application=application)
+            await _start_tags_pin(chat_id=int(value['chat_id']), chat_username=value.get('chat_username'),
+                                  limit=0, max_tags=0, context=context, target_chat=None, followup=True)
+
+        def directory_ready(value: dict[str, Any]) -> bool:
+            from app.services.source_cleanup import current_runtime
+            runtime = current_runtime()
+            return bool(runtime and not runtime._paused and runtime.client and runtime.client.is_connected()
+                        and int(value['chat_id']) in runtime.entities and _unified_owns(int(value['chat_id'])))
+
+        async def followup_loop() -> None:
+            while True:
+                try:
+                    await access_review.recover_decisions(db, application.bot)
+                    await access_review.notify_once(db, application.bot, _load_config_json())
+                    await _process_tag_directory_followups_once(db, publish_directory, directory_ready)
+                except Exception:  # noqa: BLE001 - keep persisted followups observable across transient DB failure
+                    log.exception('tag_directory_followup_tick_failed')
+                await asyncio.sleep(5)
+
+        tag_followup_task = asyncio.create_task(followup_loop(), name='tag-directory-followups')
+
     async def _on_shutdown(application: Application) -> None:
-        nonlocal heartbeat_task
+        nonlocal heartbeat_task, tag_followup_task
+        await menu_media.close()
+        if tag_followup_task is not None:
+            tag_followup_task.cancel()
+            try:
+                await tag_followup_task
+            except asyncio.CancelledError:
+                pass
+            tag_followup_task = None
         if heartbeat_task is not None:
             heartbeat_task.cancel()
             try:
@@ -5940,12 +6077,14 @@ def run_bot() -> None:
     application.add_handler(CommandHandler("scan_delete", _cmd_scan_delete))
     application.add_handler(CommandHandler("scan_status", _cmd_scan_status))
     application.add_handler(CommandHandler("scan_stop", _cmd_scan_stop))
+    application.add_handler(CommandHandler("tag_list", _cmd_tag_list))
     application.add_handler(CommandHandler("tags_pin", _cmd_tags_pin))
     application.add_handler(CommandHandler("tag_pin", _cmd_tags_pin))
     application.add_handler(CommandHandler("tag_build", _cmd_tag_build))
     application.add_handler(CommandHandler("tag_build_status", _cmd_tag_build_status))
     application.add_handler(CommandHandler("tag_build_stop", _cmd_tag_build_stop))
     application.add_handler(CommandHandler("tag_rebuild", _cmd_tag_rebuild))
+    application.add_handler(CommandHandler("media_dedupe", _cmd_media_dedupe))
     application.add_handler(CommandHandler("tag_update", _cmd_tag_update))
     application.add_handler(CommandHandler("tag_count", _cmd_tag_count))
     application.add_handler(CommandHandler("tag_rename", _cmd_tag_rename))

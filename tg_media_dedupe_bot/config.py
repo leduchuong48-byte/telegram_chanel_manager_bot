@@ -6,9 +6,10 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 import json
+import sqlite3
 
 from app.core.runtime_settings import load_runtime_settings
-from tg_media_dedupe_bot.paths import app_root, resolve_app_path
+from tg_media_dedupe_bot.paths import app_root, resolve_app_path, telethon_session_db_path
 
 
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -114,6 +115,51 @@ class Config:
     tg_session: str
 
 
+def _bot_session_path(web_session: str) -> Path:
+    """Keep short-lived Bot maintenance clients off the Web session database."""
+    web_db = telethon_session_db_path(web_session)
+    def overlaps(candidate: Path) -> bool:
+        candidate_db = telethon_session_db_path(candidate)
+        if candidate_db.resolve() == web_db.resolve():
+            return True
+        return candidate_db.exists() and web_db.exists() and os.path.samefile(candidate_db, web_db)
+
+    requested = resolve_app_path(os.getenv("TG_SESSION", "").strip() or "./sessions/user")
+    if not overlaps(requested):
+        return requested
+    for name in ("./sessions/user", "./sessions/bot_maintenance"):
+        dedicated = resolve_app_path(name)
+        if not overlaps(dedicated):
+            logger.warning("tg_session_overlaps_web_session using_dedicated_bot_session=%s", dedicated)
+            return dedicated
+    raise RuntimeError("No separate Telethon Bot session path is available")
+
+
+def bootstrap_bot_session(bot_session: str, web_session: str) -> bool:
+    """Migrate an existing Web login once with SQLite's consistent online backup."""
+    destination = telethon_session_db_path(bot_session)
+    source = telethon_session_db_path(web_session)
+    if destination == source or destination.exists() or not source.is_file():
+        return False
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    source_conn = sqlite3.connect(f"file:{source}?mode=ro", uri=True, timeout=30)
+    try:
+        destination_conn = sqlite3.connect(destination, timeout=30)
+        try:
+            source_conn.backup(destination_conn)
+        except BaseException:
+            destination_conn.close()
+            destination.unlink(missing_ok=True)
+            raise
+        else:
+            destination_conn.close()
+    finally:
+        source_conn.close()
+    destination.chmod(0o600)
+    logger.info("bot_session_bootstrapped destination=%s", destination)
+    return True
+
+
 def load_config() -> Config:
     _load_dotenv()
 
@@ -163,7 +209,7 @@ def load_config() -> Config:
     if keep_policy not in {"oldest"}:
         raise RuntimeError(f"不支持的 KEEP_POLICY: {keep_policy}")
 
-    tg_session_path = resolve_app_path(os.getenv("TG_SESSION", "").strip() or settings.web_tg_session or "./sessions/user")
+    tg_session_path = _bot_session_path(settings.web_tg_session)
     tg_session = str(tg_session_path)
     try:
         session_path = tg_session_path

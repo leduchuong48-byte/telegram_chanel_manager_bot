@@ -306,6 +306,14 @@ async def open_web_client(
 
     Locking avoids concurrent access on the same SQLite session file.
     """
+    from app.services.source_cleanup import current_runtime
+    runtime = current_runtime()
+    if runtime is not None and runtime.settings.get("enabled"):
+        if runtime.client is None or not runtime.client.is_connected():
+            raise HTTPException(503, "用户会话运行时正在重连，请稍后重试")
+        yield runtime.client
+        return
+
     api_id, api_hash = get_api_credentials(bot_config)
     session_path = resolve_web_session_path(bot_config)
     bootstrap_web_session(bot_config, session_path)

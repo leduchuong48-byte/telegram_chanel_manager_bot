@@ -62,6 +62,8 @@ class PipelineRuntime:
         self._chat_locks: dict[int, asyncio.Lock] = {}
         self._chat_paused_until: dict[int, float] = {}
         self._worker_id = f"worker-{uuid.uuid4().hex[:8]}"
+        self._queued: set[str] = set()
+        self._dispatcher: asyncio.Task | None = None
 
     @property
     def is_running(self) -> bool:
@@ -80,6 +82,7 @@ class PipelineRuntime:
         )
         self._db.append_job_event(job_id=spec.job_id, event_type="created")
         if self._started:
+            self._queued.add(spec.job_id)
             await self._queue.put(spec.job_id)
         return spec
 
@@ -93,17 +96,33 @@ class PipelineRuntime:
             SELECT job_id
             FROM jobs
             WHERE status IN ('pending', 'running', 'retry_wait')
+              AND task_type <> 'source_cleanup'
               AND (next_run_at IS NULL OR next_run_at = 0 OR next_run_at <= ?)
             ORDER BY created_at ASC
             """,
             (now,),
         ).fetchall()
         for row in rows:
+            self._queued.add(str(row["job_id"]))
             await self._queue.put(str(row["job_id"]))
         self._workers = [
             asyncio.create_task(self._worker_loop(), name=f"pipeline-worker-{i}")
             for i in range(self._worker_count)
         ]
+        self._dispatcher = asyncio.create_task(self._dispatch_due(), name="pipeline-dispatcher")
+
+    async def _dispatch_due(self) -> None:
+        while self._started:
+            rows = self._db._conn.execute(
+                "SELECT job_id FROM jobs WHERE status IN ('pending','retry_wait') "
+                "AND task_type <> 'source_cleanup' AND next_run_at<=? "
+                "ORDER BY priority DESC,created_at", (int(time.time()),)).fetchall()
+            for row in rows:
+                job_id = str(row[0])
+                if job_id not in self._queued:
+                    self._queued.add(job_id)
+                    await self._queue.put(job_id)
+            await asyncio.sleep(.1)
 
     async def _worker_loop(self) -> None:
         while self._started:
@@ -114,6 +133,7 @@ class PipelineRuntime:
             try:
                 await self._process_job(job_id)
             finally:
+                self._queued.discard(job_id)
                 self._queue.task_done()
 
     async def drain_once(self) -> None:
@@ -123,10 +143,17 @@ class PipelineRuntime:
         try:
             await self._process_job(job_id)
         finally:
+            self._queued.discard(job_id)
             self._queue.task_done()
 
     async def shutdown(self) -> None:
         self._started = False
+        if self._dispatcher is not None:
+            self._dispatcher.cancel()
+            try: await self._dispatcher
+            except asyncio.CancelledError: pass
+            self._dispatcher = None
+        self._queued.clear()
         workers = list(self._workers)
         self._workers.clear()
         for worker in workers:
@@ -165,11 +192,11 @@ class PipelineRuntime:
             await asyncio.sleep(0.02)
 
     def _release_target_lock(self, *, lock_key: str, job_id: str) -> None:
-        self._db.release_target_lock(lock_key=lock_key, job_id=job_id)
+        self._db.release_target_lock(lock_key=lock_key, job_id=job_id, worker_id=self._worker_id)
 
     async def _process_job(self, job_id: str) -> None:
         spec = self._load_job_spec(job_id)
-        if spec is None:
+        if spec is None or spec.job_type == JobType.SOURCE_CLEANUP:
             return
 
         current = self._db.get_job(job_id)
@@ -182,7 +209,7 @@ class PipelineRuntime:
 
         next_run_at = int(current["next_run_at"] or 0)
         if status == JobStatus.RETRY_WAIT.value and next_run_at > int(time.time()):
-            await asyncio.sleep(max(0, next_run_at - int(time.time())))
+            return
 
         lock = self._chat_locks.setdefault(spec.chat_id, asyncio.Lock())
         async with lock:
@@ -196,6 +223,12 @@ class PipelineRuntime:
                 await asyncio.sleep(paused_until - now_monotonic)
 
             lock_key = await self._acquire_target_lock(job_id=job_id, chat_id=spec.chat_id)
+            async def renew_lock() -> None:
+                while True:
+                    await asyncio.sleep(10)
+                    self._db.acquire_target_lock(lock_key=lock_key,job_id=job_id,
+                        worker_id=self._worker_id,lease_seconds=30)
+            renewal = asyncio.create_task(renew_lock())
             try:
                 self._db.update_job_status(job_id, JobStatus.RUNNING.value)
                 self._db.append_job_event(job_id=job_id, event_type="started")
@@ -231,9 +264,6 @@ class PipelineRuntime:
                         error=error_text,
                     )
                     self._db.append_job_event(job_id=job_id, event_type="retry_wait")
-                    await asyncio.sleep(delay)
-                    if self._started:
-                        await self._queue.put(job_id)
                     return
 
                 if retryable and next_attempt >= max_attempts:
@@ -260,7 +290,10 @@ class PipelineRuntime:
                     )
                 self._db.append_job_event(job_id=job_id, event_type="failed")
             finally:
+                renewal.cancel()
                 self._release_target_lock(lock_key=lock_key, job_id=job_id)
+                try: await renewal
+                except asyncio.CancelledError: pass
 
     def _load_job_spec(self, job_id: str) -> JobSpec | None:
         row = self._db.get_job(job_id)

@@ -114,6 +114,8 @@ async def _cleanup_expired(now: float) -> None:
 
 
 def _build_client(config: dict[str, Any]) -> TelegramClient:
+    if config.get("source_cleanup", {}).get("enabled"):
+        raise HTTPException(409, "请先停用来源清洗运行时，再变更登录会话")
     api_id, api_hash = _get_api_credentials(config)
     session_path = _resolve_session_path(config)
     return TelegramClient(str(session_path), api_id, api_hash)
@@ -130,6 +132,13 @@ async def session_status(
     if not any(candidate.exists() for candidate in _session_file_candidates(session_path)):
         return {"connected": False}
 
+    from app.services.source_cleanup import current_runtime
+    shared = current_runtime()
+    if shared is not None and shared.settings.get("enabled"):
+        if shared.client is None:
+            return {"connected": False, "detail": shared.status()["detail"]}
+        me = await shared.client.get_me()
+        return {"connected": True, "user_id": me.id, "username": me.username, "phone": me.phone}
     client = _build_client(config)
     try:
         async with web_telethon_lock():
@@ -304,6 +313,10 @@ async def logout(
     _: str = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Remove session file and clear pending states."""
+    from app.services.source_cleanup import current_runtime
+    shared = current_runtime()
+    if shared is not None and shared.settings.get("enabled"):
+        raise HTTPException(409, "请先停用来源清洗运行时，再注销用户会话")
     config_manager = _get_config_manager()
     config = config_manager.get_config()
     session_path = _resolve_session_path(config)

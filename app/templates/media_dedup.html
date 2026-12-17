@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}媒体文件去重 · 管理中心{% endblock %}
+{% block content %}
+<style>
+ #mediaRuns table,#mediaDetails table{width:100%;min-width:1080px;border-collapse:collapse;font-size:13px;line-height:1.6}
+ #mediaRuns th,#mediaDetails th{text-align:left;white-space:nowrap;color:var(--text-faint);font-weight:600}
+ #mediaRuns td,#mediaRuns th,#mediaDetails td,#mediaDetails th{padding:14px 12px;border-bottom:1px solid var(--border-soft);vertical-align:top}
+ #mediaRuns td:first-child{min-width:220px;max-width:260px;overflow-wrap:anywhere}
+ #mediaRuns td:nth-child(2){min-width:140px}
+ #mediaRuns td:nth-child(3),#mediaRuns td:nth-child(4){min-width:160px}
+ #mediaRuns .btn{font-size:12px;margin:3px 0;white-space:normal;overflow-wrap:anywhere;text-align:left}
+ #mediaChat{padding:9px;border:1px solid var(--border-strong);border-radius:8px;background:white}
+ #mediaMessage{min-height:24px;margin:12px 0;color:var(--accent)}
+ .card>p{line-height:1.7;margin:8px 0;color:var(--text-soft);font-size:14px}
+ .card h2{font-size:20px;margin-bottom:12px}
+ @media(max-width:800px){.card label{display:block;margin:10px 0!important}#previewMedia{margin-top:10px}}
+</style>
+<div class="page-header"><h1>媒体文件去重</h1><p>识别不同文件 ID 的相同内容，合并末尾标签。默认按大小、时长和画面尺寸近似匹配，不下载媒体；合并后复扫验收。</p></div>
+<div class="card" style="padding:20px;margin-bottom:16px">
+ <label for="mediaChat">群组</label> <select id="mediaChat" aria-label="选择群组"></select>
+ <label style="margin-left:16px"><input type="checkbox" id="rebuildTags"> Tag Rebuild：重建标签并合并媒体去重</label>
+ <label style="margin-left:16px"><input type="checkbox" id="watchMedia"> 验收后持续检测新消息</label>
+ <button class="btn btn-primary" id="previewMedia">开始只读盘点</button>
+ <p id="mediaMessage" role="status" aria-live="polite"></p>
+ <p>差异正文、回复关系、受保护媒体和相册冲突会列为保留或待核对。近似匹配不代表字节或画面完全一致；缺少必要媒体属性时保留原消息。</p>
+</div>
+<div class="card" style="padding:20px;margin-bottom:16px"><h2>任务进度</h2>
+ <p id="mediaRuntime"></p><div id="mediaRuns" style="overflow:auto"></div>
+</div>
+<div class="card" style="padding:20px"><h2>归并明细</h2><p>选择任务查看每条媒体的保留目标与核验状态。</p><div id="mediaDetails" style="overflow:auto"></div><button class="btn" id="moreMedia" hidden>加载更多</button></div>
+<script>
+const mediaToken=localStorage.getItem('token');if(!mediaToken)location.href='/login';
+const mediaHeaders={Authorization:`Bearer ${mediaToken}`,'Content-Type':'application/json'};
+const mediaEsc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const mediaLabels={inventory:'全量盘点',fingerprinting:'匹配准备',planning:'生成归并计划',preview:'预演就绪',executing:'执行与逐项核验',rescanning:'二次实时复扫',acceptance:'业务验收',accepted:'验收通过',accepted_with_exceptions:'自动处理完成，有保留差异',needs_review:'待核对，未验收通过',paused:'已暂停',canary_paused:'小批完成，等待继续',retry_wait:'限流或网络等待',cancelled:'已取消',running:'运行中',preview_ready:'待审阅执行'};
+let mediaBusy=false,mediaSelected='',mediaAfter=0;
+async function mediaFetch(path,method='GET',body){const r=await fetch('/api/media-dedup'+path,{method,headers:mediaHeaders,...(body?{body:JSON.stringify(body)}:{})});if(!r.ok){if(r.status===401)location.href='/login';let e=await r.json().catch(()=>({detail:'请求失败'}));throw new Error(e.detail||'请求失败');}return r.json();}
+async function mediaLoad(){if(mediaBusy)return;mediaBusy=true;try{const d=await mediaFetch('');
+ const select=document.getElementById('mediaChat'),old=select.value;select.innerHTML=d.chats.map(c=>`<option value="${c.chat_id}">${c.chat_id} · ${mediaEsc(c.capability)}</option>`).join('');if([...select.options].some(x=>x.value===old))select.value=old;
+ document.getElementById('previewMedia').disabled=!d.chats.length;
+ document.getElementById('mediaRuntime').textContent=`用户会话：${d.runtime.connected?'已连接':'未连接'}${d.runtime.paused?' · 写入已暂停':''} · 默认：元数据近似匹配，不下载媒体`;
+ document.getElementById('mediaRuns').innerHTML=`<table><thead><tr><th>群组 / 任务</th><th>阶段</th><th>盘点 / 内容指纹</th><th>执行 / 核验</th><th>复扫 / 剩余</th><th>说明</th><th>操作</th></tr></thead><tbody>${d.runs.map(r=>`<tr><td>${r.chat_id}<br><button class="btn" data-detail="${mediaEsc(r.run_id)}">${mediaEsc(r.run_id)}</button></td><td>${r.execution_stage==='object'?'同对象归并':(r.match_mode==='approximate'?'元数据近似归并':'跨对象内容核验')}<br>${mediaEsc(mediaLabels[r.phase]||r.phase)}<br>${mediaEsc(mediaLabels[r.status]||r.status)}</td><td>已扫描 ${r.scanned}<br>资源 ${r.resources} · 跨ID候选 ${r.cross_id_candidates??r.resources}<br>${r.match_mode==='approximate'?'近似特征资源 '+(r.approximate_resources??0):'完整指纹 '+r.fingerprinted}${r.match_mode==='approximate'||r.fingerprint_percent===null?'':` (${r.fingerprint_percent}%)`}</td><td>已核验删除 ${r.verified_deletions}<br>待处理 ${r.pending_actions}${r.action_percent===null?'':` · 动作进度 ${r.action_percent}%`}</td><td>复扫 ${r.rescan_scanned}<br>剩余可归并 ${r.remaining_duplicates??'尚未复扫'}<br>同说明不同文件 ${r.similar_candidates??0}</td><td>${mediaEsc(r.last_error)}<br>元数据差异 ${r.metadata_conflicts??0} · 保护 ${r.protected_units??0}<br>未知指纹/格式 ${r.unknown_fingerprints_or_metadata??0}</td><td>${['preview_ready','canary_paused'].includes(r.status)?`<button class="btn btn-primary" data-execute="${mediaEsc(r.run_id)}">${r.status==='canary_paused'?'小批核验后继续':'核验并执行归并'}</button>`:''}${['running','retry_wait'].includes(r.status)?`<button class="btn" data-control="pause" data-run="${mediaEsc(r.run_id)}">暂停</button>`:''}${r.status==='paused'?`<button class="btn" data-control="resume" data-run="${mediaEsc(r.run_id)}">继续</button>`:''}${['running','retry_wait','preview_ready','paused','canary_paused'].includes(r.status)?`<button class="btn" data-control="cancel" data-run="${mediaEsc(r.run_id)}">取消</button>`:''}</td></tr>`).join('')}</tbody></table>`;
+ }catch(e){document.getElementById('mediaMessage').textContent=e.message;}finally{mediaBusy=false;}}
+async function mediaAction(path,body){try{await mediaFetch(path,'POST',body);document.getElementById('mediaMessage').textContent='已提交，任务会持续保存进度。';await mediaLoad();}catch(e){document.getElementById('mediaMessage').textContent=e.message;}}
+async function mediaDetail(rid,append=false){try{if(!append){mediaSelected=rid;mediaAfter=0;document.getElementById('mediaDetails').innerHTML='<table><thead><tr><th>原消息</th><th>操作</th><th>保留消息</th><th>状态 / 核验</th><th>原因</th></tr></thead><tbody id="mediaDetailRows"></tbody></table>';}
+ const d=await mediaFetch(`/runs/${encodeURIComponent(rid)}?after=${mediaAfter}&limit=100`);document.getElementById('mediaDetailRows').insertAdjacentHTML('beforeend',d.items.map(x=>`<tr><td>${mediaEsc((x.source_ids||[]).join(', '))}</td><td>${mediaEsc({delete:'去重删除',edit:'标签合并',keep:'保留',external:'已不存在'}[x.operation]||x.operation)}</td><td>${mediaEsc((x.target_ids||[]).join(', '))}</td><td>${mediaEsc(x.state)} · ${x.verified?'已核验':'—'}</td><td>${mediaEsc(x.reason)}</td></tr>`).join(''));if(d.items.length)mediaAfter=d.items.at(-1).action_id;document.getElementById('moreMedia').hidden=d.items.length<100;
+ }catch(e){document.getElementById('mediaMessage').textContent=e.message;}}
+document.getElementById('previewMedia').onclick=()=>{const chat=Number(document.getElementById('mediaChat').value);if(chat)mediaAction('/runs',{chat_id:chat,rebuild_tags:document.getElementById('rebuildTags').checked,watch:document.getElementById('watchMedia').checked});};
+document.getElementById('mediaRuns').onclick=e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.detail)mediaDetail(b.dataset.detail);if(b.dataset.execute)mediaAction(`/runs/${encodeURIComponent(b.dataset.execute)}/execute`);if(b.dataset.control)mediaAction(`/runs/${encodeURIComponent(b.dataset.run)}/control`,{operation:b.dataset.control});};
+document.getElementById('moreMedia').onclick=()=>mediaDetail(mediaSelected,true);
+if(new URLSearchParams(location.search).get('rebuild')==='1')document.getElementById('rebuildTags').checked=true;
+mediaLoad();setInterval(mediaLoad,5000);
+</script>
+{% endblock %}

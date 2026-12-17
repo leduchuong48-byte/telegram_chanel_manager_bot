@@ -28,6 +28,9 @@ from tg_media_dedupe_bot.health import run_component_checks
 from tg_media_dedupe_bot.paths import resolve_app_path
 from tg_media_dedupe_bot.pipeline_runtime import PipelineRuntime
 from app.services.forwarding_runtime import UserForwardingRuntime
+from app.services.source_cleanup import SourceCleanupRuntime
+from app.routers import source_cleanup
+from app.routers import media_dedup
 
 from app.routers import (
     auth,
@@ -69,7 +72,7 @@ def create_app(
     app = FastAPI(
         title="Admin Panel API",
         description="Configuration management API for Telegram Media Dedup Bot",
-        version="4.1",
+        version="4.2",
     )
 
     # Add CORS middleware
@@ -104,6 +107,7 @@ def create_app(
     db_path = resolve_app_path(str(db_config.get("path") or "./data/bot.db"))
     cleaner_runtime = PipelineRuntime(Database(Path(db_path)), worker_count=runtime_settings.pipeline_worker_count)
     forwarding_user_runtime = UserForwardingRuntime(Database(Path(db_path)))
+    source_cleanup_runtime = SourceCleanupRuntime(Database(Path(db_path)), config_manager)
     cleaner.set_pipeline_runtime(cleaner_runtime)
     cleaner.register_runtime_executors(cleaner_runtime)
     forwarding.set_runtime(forwarding_user_runtime)
@@ -112,8 +116,10 @@ def create_app(
     async def lifespan(app: FastAPI):
         if reload_hook is not None:
             config_manager.register_reload_hook(reload_hook)
+        config_manager.register_reload_hook(source_cleanup_runtime.reload)
         config_manager.register_reload_hook(forwarding_user_runtime.reload)
         await cleaner_runtime.start()
+        await source_cleanup_runtime.reload(config_manager.get_config())
         await forwarding_user_runtime.reload(config_manager.get_config())
         await scheduler.start_scheduler(config_manager.get_config())
         set_log_loop(asyncio.get_running_loop())
@@ -146,11 +152,18 @@ def create_app(
             await cleaner_runtime.shutdown()
             await forwarding_user_runtime.shutdown()
             forwarding_user_runtime.close()
+            await source_cleanup_runtime.shutdown(close_db=True)
             await scheduler.shutdown_scheduler()
 
     app.router.lifespan_context = lifespan
 
     # Include routers
+    app.include_router(source_cleanup.router)
+    app.include_router(media_dedup.router)
+
+    @app.get('/media_dedup', response_class=HTMLResponse)
+    async def media_dedup_page(request: Request) -> HTMLResponse:
+        return templates.TemplateResponse('media_dedup.html', {'request':request,'active_page':'media_dedup'})
     app.include_router(auth.router)
     app.include_router(auth.token_router)
     app.include_router(cleaner.router)
@@ -182,6 +195,10 @@ def create_app(
     # HTML routes
     templates_path = Path(__file__).parent / "templates"
     templates = Jinja2Templates(directory=str(templates_path))
+
+    @app.get("/source_cleanup", response_class=HTMLResponse)
+    async def source_cleanup_page(request: Request) -> HTMLResponse:
+        return templates.TemplateResponse("source_cleanup.html", {"request": request, "active_page": "source_cleanup"})
 
     @app.get("/login", response_class=HTMLResponse)
     async def login_page(request: Request) -> HTMLResponse:
@@ -393,6 +410,10 @@ def create_app(
             result["components"]["worker"] = {"status": "running", "detail": "pipeline runtime running"}
         else:
             result["components"]["worker"] = {"status": "fail", "detail": "pipeline runtime stopped"}
+            result["status"] = "fail"
+        cleanup_status = source_cleanup_runtime.status()
+        result["components"]["source_cleanup"] = cleanup_status
+        if cleanup_status["status"] in {"degraded", "fail"}:
             result["status"] = "fail"
         forwarding_status = forwarding_user_runtime.status()
         if forwarding_status["status"] in {"disabled", "running"}:

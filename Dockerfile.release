@@ -1,0 +1,8 @@
+# Offline source-only build; override BASE_IMAGE only with a verified runtime.
+ARG BASE_IMAGE=telegram_mediachanel_manager_bot:4.2
+FROM ${BASE_IMAGE}
+COPY --chown=app:app tg_media_dedupe_bot /app/tg_media_dedupe_bot
+COPY --chown=app:app app /app/app
+COPY --chown=app:app scripts /app/scripts
+COPY --chown=app:app web_app.py /app/web_app.py
+USER app

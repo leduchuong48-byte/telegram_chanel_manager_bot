@@ -16,6 +16,7 @@ from app.core import scheduler
 from app.core.config_manager import ConfigManager
 from app.main import create_app
 from tg_media_dedupe_bot import telegram_bot
+from tg_media_dedupe_bot.config import bootstrap_bot_session, load_config
 from tg_media_dedupe_bot.health import preflight_or_raise, set_bot_runtime_state
 
 logger = logging.getLogger(__name__)
@@ -219,6 +220,9 @@ async def main_async():
     config = config_manager.get_config()
     _apply_bot_env(config.get("bot", {}))
     _apply_media_filter_config(config.get("web_media_filters", {}))
+    runtime_config = load_config()
+    web_session = config.get("bot", {}).get("web_tg_session") or "./sessions/webui"
+    bootstrap_bot_session(runtime_config.tg_session, web_session)
     preflight_or_raise()
     
     # Setup logging

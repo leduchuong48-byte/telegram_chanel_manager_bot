@@ -95,6 +95,8 @@ class UserForwardingRuntime:
 
     async def _run_once(self, config: dict[str, Any]) -> None:
         client = None
+        shared = False
+        on_album = on_message = None
         try:
             bot_config = get_bot_config(config)
             api_id, api_hash = get_api_credentials(bot_config)
@@ -102,20 +104,18 @@ class UserForwardingRuntime:
             target_base = resolve_app_path(
                 str(bot_config.get("forwarding_tg_session") or "./sessions/forwarding")
             )
-            _clone_session_if_needed(
-                telethon_session_db_path(source_base),
-                telethon_session_db_path(target_base),
-            )
-            client = self._client_factory(
-                str(target_base),
-                api_id,
-                api_hash,
-                auto_reconnect=True,
-                connection_retries=5,
-                retry_delay=2,
-                flood_sleep_threshold=60,
-            )
-            await client.connect()
+            from app.services.source_cleanup import current_runtime
+            runtime = current_runtime()
+            if config.get("source_cleanup", {}).get("enabled"):
+                if runtime is None or runtime.client is None:
+                    raise ConnectionError("shared user runtime is connecting")
+                client = runtime.client
+                shared = True
+            else:
+                _clone_session_if_needed(telethon_session_db_path(source_base), telethon_session_db_path(target_base))
+                client = self._client_factory(str(target_base), api_id, api_hash, auto_reconnect=True,
+                    connection_retries=5, retry_delay=2, flood_sleep_threshold=60)
+                await client.connect()
             if not await client.is_user_authorized():
                 raise RuntimeError("forwarding Telethon session is not authorized")
 
@@ -137,6 +137,10 @@ class UserForwardingRuntime:
             self._status = "running"
             self._detail = f"listening to {len(source_ids)} source chats"
             self._last_error = ""
+            if shared:
+                while client.is_connected():
+                    await asyncio.sleep(1)
+                raise ConnectionError("shared user client disconnected")
             await client.run_until_disconnected()
         except asyncio.CancelledError:
             raise
@@ -146,7 +150,10 @@ class UserForwardingRuntime:
             self._last_error = str(exc)
             raise
         finally:
-            if client is not None:
+            if shared and client is not None:
+                if on_album is not None: client.remove_event_handler(on_album)
+                if on_message is not None: client.remove_event_handler(on_message)
+            if client is not None and not shared:
                 try:
                     await client.disconnect()
                 except Exception:  # noqa: BLE001

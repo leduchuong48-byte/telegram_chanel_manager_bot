@@ -6,6 +6,7 @@ from typing import Any
 
 
 class JobType(str, Enum):
+    SOURCE_CLEANUP = "source_cleanup"
     SCAN = "scan"
     SCAN_DELETE = "scan_delete"
     DELETE_BY_TYPE = "delete_by_type"

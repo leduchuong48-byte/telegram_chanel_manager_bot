@@ -286,6 +286,8 @@
 
                 <div class="nav-group">
                     <div class="nav-group-title">Telegram 运行面</div>
+                    <a class="nav-item {% if active_page == 'media_dedup' %}active{% endif %}" href="/media_dedup"><span>媒体文件去重</span></a>
+                    <a class="nav-item {% if active_page == 'source_cleanup' %}active{% endif %}" href="/source_cleanup"><span>来源清洗</span></a>
                     <a class="nav-item {% if active_page == 'telegram_controllers' %}active{% endif %}" href="/telegram_controllers">
                         <span>🛡️</span> Telegram 控制用户
                     </a>

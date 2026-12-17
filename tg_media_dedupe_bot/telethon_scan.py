@@ -12,6 +12,10 @@ from typing import Any
 from tg_media_dedupe_bot.config import load_config
 from tg_media_dedupe_bot.db import Database
 from tg_media_dedupe_bot.models import MediaItem
+from tg_media_dedupe_bot.message_policy import (
+    bot_id_from_token, protection_reason, migrate_text_blacklist, review_legacy_deletion,
+)
+from tg_media_dedupe_bot.source_cleanup_store import unit, same_content
 
 
 @dataclass(frozen=True)
@@ -43,15 +47,12 @@ async def _maybe_await(value):
     return value
 
 
-_AD_LINK_RE = re.compile(r"(https?://|t\.me/|telegram\.me/|www\.)", re.IGNORECASE)
 _MEDIA_BLACKLIST_TYPES = ("video", "audio", "photo", "text", "document")
 
 
 def _contains_ad_text(text: str, keywords: list[str]) -> bool:
     if not text:
         return False
-    if _AD_LINK_RE.search(text):
-        return True
     folded = text.casefold()
     for keyword in keywords:
         if keyword and keyword.casefold() in folded:
@@ -266,7 +267,7 @@ async def run_scan(
     raw_blacklist = None
     if bot_chat_id is not None:
         raw_blacklist = db.get_setting(f"chat:{bot_chat_id}:media_blacklist")
-    blacklist = _parse_media_blacklist(raw_blacklist)
+    blacklist = migrate_text_blacklist(db, bot_chat_id) if bot_chat_id is not None else set()
 
     client = TelegramClient(config.tg_session, config.tg_api_id, config.tg_api_hash)
     await _maybe_await(client.connect())
@@ -295,6 +296,12 @@ async def run_scan(
 
         async def handle_delete(chat_id: int, message_id: int, media_key: str, reason: str) -> None:
             nonlocal result
+            if reason in {'media_blacklist:text', 'ad_block'}:
+                review_legacy_deletion(db, chat_id, message_id, 'ad_keyword' if reason == 'ad_block' else 'preserve_human_text')
+                return
+            current = await client.get_messages(entity, ids=[message_id])
+            if not current or current[0] is None or protection_reason(current[0], bot_id=bot_id_from_token(config.bot_token)):
+                return
             result = ScanResult(
                 scanned=result.scanned,
                 decided_delete=result.decided_delete + 1,
@@ -377,6 +384,8 @@ async def run_scan(
                 failed=result.failed,
             )
 
+            if protection_reason(msg, bot_id=bot_id_from_token(config.bot_token)):
+                continue
             text = str(getattr(msg, "message", "") or "")
             media_type = _telethon_media_type(msg)
             if _is_telethon_forwarded(msg) and _contains_ad_text(text, block_keywords):
@@ -478,6 +487,14 @@ async def run_scan(
                     db.remove_pending_deletion(chat_id=item.chat_id, message_id=delete_id)
                 continue
 
+            fresh = await client.get_messages(entity, ids=[delete_id, decision.canonical_message_id])
+            if (len(fresh) != 2 or any(m is None for m in fresh)
+                    or any(getattr(m, 'grouped_id', None) for m in fresh)
+                    or any(protection_reason(m, bot_id=bot_id_from_token(config.bot_token)) for m in fresh)
+                    or not same_content(unit([fresh[0]]), unit([fresh[1]]))):
+                review_legacy_deletion(db, item.chat_id, delete_id, 'content_different_or_unknown')
+                continue
+            _raise_if_stop_requested(stop_checker)
             try:
                 await client.delete_messages(entity, [delete_id])
             except Exception as exc:  # noqa: BLE001

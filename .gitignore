@@ -6,6 +6,12 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .env
+.env.*
+!.env.example
+config.json.*
+docker-compose.yml.bak*
+.project-push-runs/
+._*
 data/
 *.db
 *.db-shm
@@ -14,3 +20,11 @@ backups/
 config.json
 sessions/
 .DS_Store
+
+# Reproducible test/build output
+.coverage*
+htmlcov/
+coverage.xml
+build/
+dist/
+*.egg-info/

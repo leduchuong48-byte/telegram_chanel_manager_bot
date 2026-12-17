@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from typing import Any
+from collections.abc import Awaitable, Callable
 
 from tg_media_dedupe_bot.db import Database
 from tg_media_dedupe_bot.reliability import classify_delete_error
+from tg_media_dedupe_bot.message_policy import review_legacy_deletion
 
 
 @dataclass(frozen=True)
@@ -60,12 +62,18 @@ async def process_pending_deletions(
     chat_id: int,
     pending: list[tuple[int, str, str]],
     retry_failed: bool = True,
+    verify: Callable[[int, str, str], Awaitable[bool]] | None = None,
 ) -> DeletionBatchResult:
     candidates: list[tuple[int, str, str]] = []
     skipped = 0
     terminal = 0
     for message_id, media_key, reason in pending:
         existing = db.get_deletion_record(chat_id, message_id)
+        if existing is None or existing.result != 'success':
+            if verify is None or not await verify(message_id, media_key, reason):
+                review_legacy_deletion(db, chat_id, message_id, reason)
+                skipped += 1
+                continue
         if existing is None:
             candidates.append((message_id, media_key, reason))
             continue

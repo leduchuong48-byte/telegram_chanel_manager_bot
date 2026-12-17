@@ -97,7 +97,8 @@ class ConfigManager:
 
     def get_config(self) -> dict[str, Any]:
         """Get current configuration."""
-        return self.config
+        from tg_media_dedupe_bot.access_review import effective_config
+        return effective_config(self.config, self.config_path.parent)
 
     def update_config(self, new_config: dict[str, Any]) -> tuple[bool, str]:
         """
@@ -147,7 +148,7 @@ class ConfigManager:
             self._load_config()
             for hook in self._reload_hooks:
                 try:
-                    result = hook(self.config)
+                    result = hook(self.get_config())
                     if asyncio.iscoroutine(result):
                         await result
                 except Exception as hook_error:

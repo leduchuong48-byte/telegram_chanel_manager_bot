@@ -46,7 +46,10 @@ def extract_bot_hashtags(text: str, entities: list[Any] | None) -> list[str]:
         length = int(getattr(ent, "length", 0) or 0)
         if length <= 1:
             continue
-        raw = text[offset : offset + length]
+        try:
+            raw = text.encode('utf-16-le')[offset*2:(offset+length)*2].decode('utf-16-le')
+        except UnicodeDecodeError:
+            continue
         if raw.startswith("#") and len(raw) > 1:
             tags.append(raw[1:])
 
@@ -66,7 +69,10 @@ def extract_telethon_hashtags(text: str, entities: list[Any] | None) -> list[str
         length = int(getattr(ent, "length", 0) or 0)
         if length <= 1:
             continue
-        raw = text[offset : offset + length]
+        try:
+            raw = text.encode('utf-16-le')[offset*2:(offset+length)*2].decode('utf-16-le')
+        except UnicodeDecodeError:
+            continue
         if raw.startswith("#") and len(raw) > 1:
             tags.append(raw[1:])
 

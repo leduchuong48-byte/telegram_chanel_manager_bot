@@ -1,55 +1,96 @@
-# Telegram 群组/频道媒体管理器
+<div align="center">
+
+# Telegram Channel & Group Media Manager Bot
+
+**Telegram Bot `/menu`-first media deduplication, tag governance, and source cleanup bot (with an auxiliary Web Admin panel)**
+
+![Version](https://img.shields.io/badge/Version-4.2-0a78ea?style=flat-square)
+![Telegram Bot](https://img.shields.io/badge/Telegram_Bot-%2Fmenu_Control-26a5e4?style=flat-square)
+![Python](https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square)
+![Telethon](https://img.shields.io/badge/Telethon-MTProto-1c93e3?style=flat-square)
+![FastAPI](https://img.shields.io/badge/FastAPI-Auxiliary_WebUI-009688?style=flat-square)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ed?style=flat-square)
+
+[简体中文](./README.md) · **English**
+
+[Screenshots](#screenshots) · [Features and Boundaries](#features-and-boundaries) · [Deployment](#deployment) · [Configuration](#configuration) · [Usage](#usage) · [Security](#security)
+
+</div>
+
+---
 
 ## Introduction
 
-A Telegram group and channel operations tool for media deduplication, tag maintenance, and content governance with a Bot runtime and FastAPI web console.
+Channel Manager Bot (`chanel_manager_bot`) **v4.2** is a self-hosted Telegram channel and group management bot designed around its interactive **`/menu` inline control menu**. Administrators can adjust tag counts, toggle media type blacklists, hide forwarded sources, rebuild/pin tag directories, run media filters, and preview deduplication directly inside Telegram chats.
 
-## Problem and target users
-
-It reduces repetitive work in media deduplication, historical content organization, and risk-content review by centralizing task state, failures, and human confirmation.
-
-For individual operators and small teams maintaining Telegram group or channel content who need previewable, controlled cleanup workflows.
-
-## Features and limitations
-
-- Detects duplicate media in new Bot updates with idempotent records and a pending-delete queue.
-- Uses a Telethon user session for historical scans, tag extraction, tag rebuilding, and tag catalog maintenance.
-- Provides task, failure, log, session, visibility-diagnostic, and runtime-configuration views in the web console.
-- Provides content-governance workflows for tag review, ad-risk analysis, blacklists, and human confirmation.
-- Supports forwarding rules, text blocking, media filters, Bot operators, and AI provider settings.
-- Stores task, deduplication, and runtime state in SQLite with health checks.
-
-- The Telegram Bot API generally handles received updates; historical scans require a configured Telethon user session.
-- Deletion requires the relevant administrator permission, so dry-run and human review are recommended first.
-- The public repository excludes real tokens, API credentials, sessions, databases, backups, and production media; example configuration is initialization-only.
-- Screenshots use an empty database and demo login state and do not represent a connected Telegram account or production data.
-
-## Deployment
-
-- For Docker Compose, copy .env.example to .env, prepare config.json, and run docker compose up -d.
-- The published image is leduchuong/telegram_mediachanel_manager_bot:4.1.
-- The web console listens on container port 8000; the compose example maps it to host port 1009 and can be adjusted.
-- You can also build locally with docker build -t telegram_mediachanel_manager_bot:4.1 .
-
-## Configuration
-
-- Copy config.json.example to config.json and set web_admin.secret_key; change-me is only a placeholder.
-- Configure bot_token, api_id, api_hash, target_chat_ids, and web_tg_session in the bot section of config.json.
-- Start with bot.dry_run=true and bot.delete_duplicates=false, then enable writes only after permission and visibility checks.
-- .env is reserved for container logging, compatibility paths, and the SQLite path; config.json is authoritative for business settings.
-
-## Usage
-
-After startup, open http://localhost:1009/login and sign in with a Web user from config.json. Confirm the Telethon session in the session center, create preview tasks from the task or content-governance views, and apply destructive changes only after review.
+> [!NOTE]
+> **Telegram Bot `/menu` is the primary daily interface.** The built-in FastAPI Web Admin panel (container port `8000`, default Compose mapping `1009:8000`) serves as an **auxiliary console** for initial configuration, `/health` inspection, and audit review.
 
 ## Screenshots
 
-![Web console overview](screenshots/dashboard-desktop.png)
+### Telegram Bot `/menu` Control Menu — Illustrative Mockups (Primary Interface)
 
-![Content governance workbench](screenshots/content-ops-desktop.png)
+<p align="center">
+  <img src="./docs/screenshots/bot-menu-main.png" width="260" alt="Telegram Bot /menu Main Menu Mockup" />
+  <img src="./docs/screenshots/bot-menu-filter.png" width="260" alt="Bot /start v4.2 and Media Filter Submenu Mockup" />
+  <img src="./docs/screenshots/bot-menu-dedupe.png" width="260" alt="Media Blacklist and /media_dedupe Preview Mockup" />
+</p>
 
-![Mobile login page](screenshots/login-mobile.png)
+<p align="center">
+  <sub>Illustrative mockups rendered from the real Bot menu layout with sanitized placeholder data (not live production captures).</sub>
+</p>
+
+<details>
+<summary>Expand Auxiliary Web Admin Screenshots (Desktop)</summary>
+
+<br />
+
+![Dashboard Overview](./docs/screenshots/dashboard.png)
+
+![Media Deduplication Pipeline](./docs/screenshots/media-dedup.png)
+
+![Source Cleanup Governance](./docs/screenshots/source-cleanup.png)
+
+</details>
+
+## Features and Boundaries
+
+- **Interactive `/menu` Control Plane**: 13 inline actions covering tag count, media type blacklist, auto source hiding, batch history hiding, tag update, pinned directory, add tag, delete media by text, batch delete, text purge, and media filtering.
+- **Idempotent Real-Time & Approximate History Deduplication**: Uses `file_unique_id` for real-time updates and attribute-based approximate matching (size + rounded duration + resolution, without downloading payloads) for `/media_dedupe preview|run|execute|pause|resume|cancel`.
+- **Safety Boundaries**: Requires admin delete permissions in target chats; destructive actions require inline confirmation; approximate matching is not visual similarity; source cleanup defaults to `observe_only: true`.
+- **Auxiliary Web Admin**: Optional FastAPI console for editing `config.json`, checking `/health`, and inspecting task/review/dead-letter queues.
+
+## Deployment
+
+```bash
+cp config.json.example config.json
+cp .env.example .env
+mkdir -p data sessions backups
+
+docker pull leduchuong/telegram_mediachanel_manager_bot:4.2
+docker compose up -d
+```
+
+## Configuration
+
+`config.json` is the single authoritative source for business settings; `.env` is reserved for container-level options (`LOG_LEVEL=INFO`).
+
+| Setting | File | Purpose | Placeholder |
+| :--- | :--- | :--- | :--- |
+| `bot.dry_run` | `config.json` | Record delete candidates without deleting | `true` |
+| `bot.delete_duplicates` | `config.json` | Enable automatic duplicate deletion | `false` |
+| `bot.tag_count` | `config.json` | Default tag count (also tunable in `/menu`) | `3` |
+| `source_cleanup.observe_only` | `config.json` | Keep source cleanup read-only | `true` |
+| `web_admin.secret_key` | `config.json` | Auxiliary Web UI session secret | `change-me` |
+
+## Usage
+
+1. Add the Bot as an admin with delete-message permission in your target chat.
+2. Send `/start` to verify version `4.2`, then send `/menu` to open the inline control menu.
+3. Use `/media_dedupe preview` and `/media_dedupe execute <task_id>` for controlled historical deduplication.
+4. Optionally open `http://<your-host>:1009` when you need the auxiliary Web Admin console.
 
 ## Security
 
-The staging tree excludes environment files, real configuration, Telegram sessions, databases, backups, caches, and runtime logs, and passed the built-in scan, Gitleaks, and TruffleHog. Inject real credentials only in the deployment environment, use a strong web secret, restrict console exposure, and validate with dry-run before enabling deletion.
+> [!IMPORTANT]
+> Never commit `config.json`, `.env`, `data/`, `sessions/`, or `backups/`. Replace default `secret_key` and password hashes immediately after first deployment.
